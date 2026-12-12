@@ -49,6 +49,7 @@ export function PositionCalculator({
   const workspaceName = workspaces.data?.find((workspace) => workspace.id === workspaceId)?.name ?? 'this workspace'
   const openCount = plans.data?.filter((plan) => plan.status === 'OPEN').length ?? 0
   const calculatorReady = Boolean(rule.data)
+  const reviewingPlans = tab === 'plans' || tab === 'history'
   const tabHasFooter = ((tab === 'calculator' || tab === 'rule') && calculatorReady) || (tab === 'plans' && !!seed)
 
   return (
@@ -65,7 +66,7 @@ export function PositionCalculator({
       <DialogContent
         data-tab={tab}
         data-plan-list={tab === 'plans' && !seed ? '' : undefined}
-        className="flex max-h-[calc(100dvh-2rem)] min-h-[min(560px,calc(100dvh-2rem))] flex-col overflow-hidden font-[Arial,Helvetica,sans-serif] data-[tab=calculator]:h-[min(40rem,calc(100dvh-2rem))] data-plan-list:h-[min(35rem,calc(100dvh-2rem))] sm:max-w-2xl sm:data-[tab=plans]:max-w-3xl data-open:animate-none data-closed:animate-none"
+        className="flex max-h-[calc(100dvh-2rem)] min-h-[min(560px,calc(100dvh-2rem))] flex-col overflow-hidden font-[Arial,Helvetica,sans-serif] data-[tab=calculator]:h-[min(40rem,calc(100dvh-2rem))] data-plan-list:h-[min(35rem,calc(100dvh-2rem))] sm:max-w-2xl sm:data-[tab=plans]:max-w-3xl sm:data-[tab=history]:max-w-3xl data-open:animate-none data-closed:animate-none"
       >
         <DialogHeader className="shrink-0">
           <DialogTitle className="flex items-center gap-2 font-[Arial,Helvetica,sans-serif]">
@@ -74,8 +75,8 @@ export function PositionCalculator({
             </span>
             Position Calculator
           </DialogTitle>
-          <DialogDescription className={tab === 'plans' ? 'sr-only' : undefined}>
-            {tab === 'plans' ? 'Review and save your trade plans.' : 'Calculate your position size based on your account risk.'}
+          <DialogDescription className={reviewingPlans ? 'sr-only' : undefined}>
+            {reviewingPlans ? 'Review your trade plans.' : 'Calculate your position size based on your account risk.'}
           </DialogDescription>
         </DialogHeader>
 
@@ -145,11 +146,13 @@ export function PositionCalculator({
             )}
           </TabsContent>
 
-          <TabsContent value="history" className={panelClass}>
+          <TabsContent value="history" className="flex min-h-0 flex-col font-sans">
             <HistoryTab
               workspaceId={workspaceId}
               plans={plans.data}
               loading={plans.isPending}
+              failed={plans.isError}
+              onRetry={() => void plans.refetch()}
               onOpenTrade={() => onOpenChange(false)}
               onPlans={() => setTab('plans')}
               onCalculator={() => setTab('calculator')}
