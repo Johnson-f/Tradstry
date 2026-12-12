@@ -7,7 +7,12 @@ import { loadAllTrades, type TradePage } from './trade-list'
 
 const OPTION_FIELDS = 'underlying expiry right strike multiplier'
 export const LABEL_REF = 'id kind name color archived'
-const ANNOTATION_FIELDS = `id tradeId notes edges { ${LABEL_REF} } entryTactics { ${LABEL_REF} } tags { ${LABEL_REF} }
+export const PLAYBOOK_FIELDS = `id name version archived edges { ${LABEL_REF} } entryTactics { ${LABEL_REF} }
+  entryRules { id text } exitRules { id text } notes`
+const SCORE = 'followed broken pending notApplicable'
+const REVIEW = `playbookReview { snapshot { ${PLAYBOOK_FIELDS} } answers { ruleId state }
+  entry { ${SCORE} } exit { ${SCORE} } overall { ${SCORE} } }`
+const ANNOTATION_FIELDS = `id tradeId playbook { id name version archived } notes edges { ${LABEL_REF} } entryTactics { ${LABEL_REF} } tags { ${LABEL_REF} }
   mistakes { ${LABEL_REF} } initialStop plannedRisk
   behavior { conviction marketRegime plannedPreMarket revengeTrade brokeThirtyMinuteRule ruleAdherence }
   version updatedAt orphaned`
@@ -29,6 +34,7 @@ export interface TradeFilter {
   status?: string | null
   direction?: string | null
   symbol?: string | null
+  playbookId?: string | null
   edgeId?: string | null
   entryTacticId?: string | null
   tagId?: string | null
@@ -58,7 +64,7 @@ export function useTrades(workspaceId: string, filter: TradeFilter, sort: TradeS
   return useQuery({
     queryKey: [...TRADES_KEY, workspaceId, 'list', filter, sort],
     queryFn: ({ signal }) => fetchTrades(workspaceId, filter, sort, signal),
-    placeholderData: keepPreviousData,
+    placeholderData: filter.playbookId ? undefined : keepPreviousData,
   })
 }
 
@@ -128,7 +134,7 @@ export function useTrade(workspaceId: string, tradeId: string) {
     queryFn: () =>
       graphql<{ trade: TradeDetail | null }>(
         `query Trade($w: ID!, $id: ID!) { trade(workspaceId: $w, id: $id) {
-          trade { ${TRADE_FIELDS} }
+          trade { ${TRADE_FIELDS} annotation { ${REVIEW} } }
           suggestedStop { price orderType placedAt status }
           fills { key role executedAt quantity price fee derived manual }
           lots { id direction openedBy acquiredAt holdingFrom originalQuantity quantity costPerUnit taxCostAdjustment
@@ -419,7 +425,7 @@ export function useSaveAnnotation(workspaceId: string, tradeId: string) {
     mutationFn: ({ version, input }: { version: number | null; input: Record<string, unknown> }) =>
       graphql<{ saveTradeAnnotation: TradeAnnotation }>(
         `mutation SaveAnnotation($w: ID!, $t: ID!, $v: Int, $input: TradeAnnotationInput!) {
-          saveTradeAnnotation(workspaceId: $w, tradeId: $t, expectedVersion: $v, input: $input) { ${ANNOTATION_FIELDS} }
+          saveTradeAnnotation(workspaceId: $w, tradeId: $t, expectedVersion: $v, input: $input) { ${ANNOTATION_FIELDS} ${REVIEW} }
         }`,
         { w: workspaceId, t: tradeId, v: version, input },
       ).then((data) => data.saveTradeAnnotation),

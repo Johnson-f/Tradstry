@@ -43,10 +43,11 @@ export function ConnectBrokerMenu() {
     >
       <DropdownMenuTrigger
         render={<Button variant="outline" size="sm" />}
-        className="h-8 shrink-0 gap-1.5 px-3"
+        className="h-8 shrink-0 gap-1.5 px-3 max-sm:w-8 max-sm:px-0"
+        title="Connect Broker"
       >
         <HugeiconsIcon icon={Add01Icon} className="size-3.5" strokeWidth={1.5} aria-hidden />
-        Connect Broker
+        <span className="max-sm:sr-only">Connect Broker</span>
       </DropdownMenuTrigger>
       <DropdownMenuContent
         align="end"

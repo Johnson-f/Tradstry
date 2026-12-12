@@ -77,7 +77,7 @@ export function SelfReview({ stats, phrase }: { stats: TradeStats; phrase: strin
           <div className="grid grid-cols-2 gap-2 @2xl/main:grid-cols-5">
             <Stat label="Trades answered" value={behavior.recorded} detail={`of ${stats.trades}`} />
             <Stat label="Average conviction" value={score(behavior.averageConviction)} />
-            <Stat label="Average rule score" value={score(behavior.averageRuleAdherence)} />
+            <Stat label="Average manual rule score" value={score(behavior.averageRuleAdherence)} />
             <Stat label="Revenge trades" value={count(behavior.byRevenge, 'Revenge trade')} />
             <Stat label="Broke 30-minute rule" value={count(behavior.byThirtyMinuteRule, 'Broke the 30-minute rule')} />
           </div>
@@ -89,7 +89,7 @@ export function SelfReview({ stats, phrase }: { stats: TradeStats; phrase: strin
               phrase={phrase}
             />
             <ScoreCard
-              title="Rule adherence"
+              title="Manual rule adherence"
               description="Results by how closely you followed your rules, from 1 to 5."
               rows={behavior.byRuleAdherence}
               phrase={phrase}

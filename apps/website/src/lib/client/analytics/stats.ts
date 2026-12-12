@@ -131,6 +131,26 @@ export interface TradeStats {
 
 const BUCKET = 'key trades wins losses net winRate labelId color expectancy expectancyR'
 
+interface TradingVolume {
+  bought: Decimal
+  sold: Decimal
+  total: Decimal
+  capitalDeployed: Decimal
+}
+
+/** All executions in this workspace, including fills on positions still open. */
+export function useTradingVolume(workspaceId: string) {
+  return useQuery({
+    queryKey: [...TRADES_KEY, workspaceId, 'volume'],
+    queryFn: () =>
+      graphql<{ tradingVolume: TradingVolume }>(
+        'query TradingVolume($w: ID!) { tradingVolume(workspaceId: $w) { bought sold total capitalDeployed } }',
+        { w: workspaceId },
+      ),
+    select: (data) => data.tradingVolume,
+  })
+}
+
 /** Closed-trade statistics for a workspace, or every workspace when it is null. */
 export function useTradeStats(workspaceId: string | null, from: string | null, to: string | null = null) {
   return useQuery({

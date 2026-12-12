@@ -257,13 +257,14 @@ function Chips({ labels }: { labels: LabelRef[] }) {
 function JournalLabels({ annotation }: { annotation: TradeAnnotation | null }) {
   if (!annotation) return null
   const { edges, entryTactics, tags, mistakes } = annotation
-  if ([edges, entryTactics, tags, mistakes].every((labels) => labels.length === 0)) return null
+  if (!annotation.playbook && [edges, entryTactics, tags, mistakes].every((labels) => labels.length === 0)) return null
   return (
     <section aria-labelledby="journal-heading">
       <h2 id="journal-heading" className="text-base font-semibold">
         Journal
       </h2>
       <dl className="mt-2">
+        {annotation.playbook && <Tile label="Playbook">{annotation.playbook.name}</Tile>}
         <Tile label="Edges">
           <Chips labels={edges} />
         </Tile>

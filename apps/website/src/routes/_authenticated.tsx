@@ -1,7 +1,7 @@
 import { Link, Outlet, createFileRoute, redirect, useParams, useRouterState } from '@tanstack/react-router'
-import { Analytics01Icon, Calculator01Icon, QuillWrite02Icon } from '@hugeicons/core-free-icons'
+import { Calculator01Icon, QuillWrite02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { ChevronRight, House, LifeBuoy } from 'lucide-react'
+import { BookOpen, ChevronRight, House, LifeBuoy } from 'lucide-react'
 import { Suspense, useState } from 'react'
 import { UserMenu } from '@/components/account/user-menu'
 import { ConnectBrokerMenu } from '@/components/brokerage/connect-broker-menu'
@@ -50,13 +50,12 @@ function AppLayout() {
   const section = workspaceSection(pathname)
   const isHome = title === 'Dashboard'
   const isJournal = title === 'Journal'
-  const isAnalytics = title === 'Analytics'
   const { workspaceId, tradeId } = useParams({ strict: false })
   const settings = useSettings()
   useRealtimeUpdates()
   const [plannerOpen, setPlannerOpen] = useState(false)
   setDisplayTimeZone(settings.data?.timeZone ?? 'LOCAL')
-  const showPageTitle = !workspaceId || !(isHome || isJournal || isAnalytics)
+  const showPageTitle = !workspaceId || !(isHome || isJournal || section === 'playbooks')
   const content = (
     <Suspense
       fallback={
@@ -123,17 +122,17 @@ function AppLayout() {
               <HugeiconsIcon icon={QuillWrite02Icon} className="size-5" strokeWidth={1.5} aria-hidden />
             </RailItem>
             <RailItem
-              label="Analytics"
+              label="Playbooks"
               render={
                 <Link
-                  {...workspaceLocation(workspaceId, 'analytics')}
-                  aria-label="Analytics"
-                  aria-current={isAnalytics ? 'page' : undefined}
-                  className={isAnalytics ? `${railLinkClass} ${activeRailLinkClass}` : railLinkClass}
+                  {...workspaceLocation(workspaceId, 'playbooks')}
+                  aria-label="Playbooks"
+                  aria-current={section === 'playbooks' ? 'page' : undefined}
+                  className={section === 'playbooks' ? `${railLinkClass} ${activeRailLinkClass}` : railLinkClass}
                 />
               }
             >
-              <HugeiconsIcon icon={Analytics01Icon} className="size-5" strokeWidth={1.5} aria-hidden />
+              <BookOpen className="size-5" strokeWidth={1.6} aria-hidden />
             </RailItem>
           </nav>
 
@@ -171,15 +170,15 @@ function AppLayout() {
           <header className="flex h-10 shrink-0 items-center gap-3 border-b border-neutral-200/60 px-4 dark:border-white/10">
             <nav aria-label="Breadcrumb" className="min-w-0 flex-1">
               <ol className="flex min-w-0 items-center gap-2.5 text-sm">
-                <li>
+                <li className={isJournal && workspaceId ? 'max-sm:hidden' : undefined}>
                   <span className="text-neutral-400">Tradstry</span>
                 </li>
                 {(workspaceId || isHome) && (
                   <li
-                    className="flex min-w-0 items-center gap-2.5"
+                    className="flex min-w-0 items-center gap-2.5 [&>button]:shrink"
                     aria-current={!showPageTitle ? 'page' : undefined}
                   >
-                    <ChevronRight className="size-3.5 shrink-0 text-neutral-400" aria-hidden />
+                    <ChevronRight className={`size-3.5 shrink-0 text-neutral-400 ${isJournal ? 'max-sm:hidden' : ''}`} aria-hidden />
                     <WorkspaceSwitcher workspaceId={workspaceId} section={section} />
                   </li>
                 )}
@@ -197,9 +196,7 @@ function AppLayout() {
                 <ConnectBrokerMenu />
               </div>
             )}
-            {(isHome || isAnalytics) && workspaceId && (
-              <PeriodMenu workspaceId={workspaceId} section={isHome ? 'home' : 'analytics'} />
-            )}
+            {isHome && workspaceId && <PeriodMenu workspaceId={workspaceId} />}
           </header>
           <main id="dashboard-content" tabIndex={-1} className="min-h-0 min-w-0 flex-1 overflow-hidden outline-none">
             {tradeId ? (

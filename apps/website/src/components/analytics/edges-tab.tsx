@@ -61,11 +61,11 @@ function displayName(dimension: Dimension, row: Bucket): string {
 function Matrix({
   cells,
   workspaceId,
-  rangeStart,
+  dates,
 }: {
   cells: EdgeTacticCell[]
   workspaceId: string
-  rangeStart: string | null
+  dates: { closedFrom: string; closedTo: string } | null
 }) {
   const unique = (labels: Array<LabelRef | null>) => {
     const seen = new Map<string, LabelRef | null>()
@@ -78,7 +78,6 @@ function Matrix({
     cells.find(
       (c) => (c.edge?.id ?? NONE) === (edge?.id ?? NONE) && (c.entryTactic?.id ?? NONE) === (tactic?.id ?? NONE),
     )
-  const since = rangeStart ? { closedFrom: rangeStart } : {}
 
   return (
     <div className="mt-4 overflow-x-auto rounded-xl border">
@@ -101,7 +100,7 @@ function Matrix({
                   name={edge?.name ?? 'No edge'}
                   color={edge?.color ?? null}
                   workspaceId={workspaceId}
-                  filter={edge ? { edgeId: edge.id, ...since } : undefined}
+                  filter={edge ? { edgeId: edge.id, ...dates } : undefined}
                 />
               </TableHead>
               {tactics.map((tactic) => {
@@ -135,22 +134,20 @@ export function EdgesTab({
   stats,
   phrase,
   workspaceId,
-  rangeStart,
+  dates,
 }: {
   stats: TradeStats
   phrase: string
   workspaceId: string
-  /** First trading day of the range, `YYYY-MM-DD`, or null for all history. */
-  rangeStart: string | null
+  dates: { closedFrom: string; closedTo: string } | null
 }) {
   const [dimension, setDimension] = useState<Dimension>('symbol')
   const chosen = DIMENSIONS.find((option) => option.value === dimension) ?? DIMENSIONS[0]
   const rows = chosen.rows(stats)
-  const since = rangeStart ? { closedFrom: rangeStart } : {}
   const filterFor = (row: Bucket): JournalFilter | undefined => {
-    if (dimension === 'symbol') return { symbol: row.key, ...since }
+    if (dimension === 'symbol') return { symbol: row.key, ...dates }
     const key = LABEL_FILTER[dimension]
-    return key && row.labelId ? { [key]: row.labelId, ...since } : undefined
+    return key && row.labelId ? { [key]: row.labelId, ...dates } : undefined
   }
 
   return (
@@ -208,7 +205,7 @@ export function EdgesTab({
         {stats.edgeTactic.length <= 1 ? (
           <EmptyNote>Label trades with edges and entry tactics to compare the pairs.</EmptyNote>
         ) : (
-          <Matrix cells={stats.edgeTactic} workspaceId={workspaceId} rangeStart={rangeStart} />
+          <Matrix cells={stats.edgeTactic} workspaceId={workspaceId} dates={dates} />
         )}
       </DashboardCard>
     </div>

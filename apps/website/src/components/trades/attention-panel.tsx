@@ -158,7 +158,7 @@ export function AttentionPanel({ workspaceId }: { workspaceId: string }) {
             <Row
               key={note.id}
               icon="warning"
-              title="A journal entry lost its trade"
+              title={note.playbook ? `${note.playbook.name} · Journal entry lost its trade` : 'A journal entry lost its trade'}
               detail={noteText(note.notes).trim() ? `“${noteText(note.notes).slice(0, 120)}”` : 'Its trade was regrouped or its fills were removed.'}
             >
               <Button

@@ -24,9 +24,10 @@ import { Route as AuthenticatedBrokerageConnectionsRouteImport } from './routes/
 import { Route as AuthenticatedWWorkspaceIdRouteRouteImport } from './routes/_authenticated/w/$workspaceId/route'
 import { Route as AuthenticatedBrokerageOauthCallbackRouteImport } from './routes/_authenticated/brokerage/oauth.callback'
 import { Route as AuthenticatedWWorkspaceIdIndexRouteImport } from './routes/_authenticated/w/$workspaceId/index'
-import { Route as AuthenticatedWWorkspaceIdAnalyticsRouteImport } from './routes/_authenticated/w/$workspaceId/analytics'
 import { Route as AuthenticatedWWorkspaceIdJournalIndexRouteImport } from './routes/_authenticated/w/$workspaceId/journal/index'
 import { Route as AuthenticatedWWorkspaceIdJournalTradeIdRouteImport } from './routes/_authenticated/w/$workspaceId/journal/$tradeId'
+import { Route as AuthenticatedWWorkspaceIdPlaybooksIndexRouteImport } from './routes/_authenticated/w/$workspaceId/playbooks/index'
+import { Route as AuthenticatedWWorkspaceIdPlaybooksPlaybookIdRouteImport } from './routes/_authenticated/w/$workspaceId/playbooks/$playbookId'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -108,12 +109,6 @@ const AuthenticatedWWorkspaceIdIndexRoute =
     path: '/',
     getParentRoute: () => AuthenticatedWWorkspaceIdRouteRoute,
   } as any)
-const AuthenticatedWWorkspaceIdAnalyticsRoute =
-  AuthenticatedWWorkspaceIdAnalyticsRouteImport.update({
-    id: '/analytics',
-    path: '/analytics',
-    getParentRoute: () => AuthenticatedWWorkspaceIdRouteRoute,
-  } as any)
 const AuthenticatedWWorkspaceIdJournalIndexRoute =
   AuthenticatedWWorkspaceIdJournalIndexRouteImport.update({
     id: '/journal/',
@@ -124,6 +119,18 @@ const AuthenticatedWWorkspaceIdJournalTradeIdRoute =
   AuthenticatedWWorkspaceIdJournalTradeIdRouteImport.update({
     id: '/journal/$tradeId',
     path: '/journal/$tradeId',
+    getParentRoute: () => AuthenticatedWWorkspaceIdRouteRoute,
+  } as any)
+const AuthenticatedWWorkspaceIdPlaybooksIndexRoute =
+  AuthenticatedWWorkspaceIdPlaybooksIndexRouteImport.update({
+    id: '/playbooks/',
+    path: '/playbooks/',
+    getParentRoute: () => AuthenticatedWWorkspaceIdRouteRoute,
+  } as any)
+const AuthenticatedWWorkspaceIdPlaybooksPlaybookIdRoute =
+  AuthenticatedWWorkspaceIdPlaybooksPlaybookIdRouteImport.update({
+    id: '/playbooks/$playbookId',
+    path: '/playbooks/$playbookId',
     getParentRoute: () => AuthenticatedWWorkspaceIdRouteRoute,
   } as any)
 
@@ -141,10 +148,11 @@ export interface FileRoutesByFullPath {
   '/brokerage/connections': typeof AuthenticatedBrokerageConnectionsRoute
   '/brokerage/': typeof AuthenticatedBrokerageIndexRoute
   '/brokerage/oauth/callback': typeof AuthenticatedBrokerageOauthCallbackRoute
-  '/w/$workspaceId/analytics': typeof AuthenticatedWWorkspaceIdAnalyticsRoute
   '/w/$workspaceId/': typeof AuthenticatedWWorkspaceIdIndexRoute
   '/w/$workspaceId/journal/$tradeId': typeof AuthenticatedWWorkspaceIdJournalTradeIdRoute
+  '/w/$workspaceId/playbooks/$playbookId': typeof AuthenticatedWWorkspaceIdPlaybooksPlaybookIdRoute
   '/w/$workspaceId/journal/': typeof AuthenticatedWWorkspaceIdJournalIndexRoute
+  '/w/$workspaceId/playbooks/': typeof AuthenticatedWWorkspaceIdPlaybooksIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -159,10 +167,11 @@ export interface FileRoutesByTo {
   '/brokerage/connections': typeof AuthenticatedBrokerageConnectionsRoute
   '/brokerage': typeof AuthenticatedBrokerageIndexRoute
   '/brokerage/oauth/callback': typeof AuthenticatedBrokerageOauthCallbackRoute
-  '/w/$workspaceId/analytics': typeof AuthenticatedWWorkspaceIdAnalyticsRoute
   '/w/$workspaceId': typeof AuthenticatedWWorkspaceIdIndexRoute
   '/w/$workspaceId/journal/$tradeId': typeof AuthenticatedWWorkspaceIdJournalTradeIdRoute
+  '/w/$workspaceId/playbooks/$playbookId': typeof AuthenticatedWWorkspaceIdPlaybooksPlaybookIdRoute
   '/w/$workspaceId/journal': typeof AuthenticatedWWorkspaceIdJournalIndexRoute
+  '/w/$workspaceId/playbooks': typeof AuthenticatedWWorkspaceIdPlaybooksIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -180,10 +189,11 @@ export interface FileRoutesById {
   '/_authenticated/brokerage/connections': typeof AuthenticatedBrokerageConnectionsRoute
   '/_authenticated/brokerage/': typeof AuthenticatedBrokerageIndexRoute
   '/_authenticated/brokerage/oauth/callback': typeof AuthenticatedBrokerageOauthCallbackRoute
-  '/_authenticated/w/$workspaceId/analytics': typeof AuthenticatedWWorkspaceIdAnalyticsRoute
   '/_authenticated/w/$workspaceId/': typeof AuthenticatedWWorkspaceIdIndexRoute
   '/_authenticated/w/$workspaceId/journal/$tradeId': typeof AuthenticatedWWorkspaceIdJournalTradeIdRoute
+  '/_authenticated/w/$workspaceId/playbooks/$playbookId': typeof AuthenticatedWWorkspaceIdPlaybooksPlaybookIdRoute
   '/_authenticated/w/$workspaceId/journal/': typeof AuthenticatedWWorkspaceIdJournalIndexRoute
+  '/_authenticated/w/$workspaceId/playbooks/': typeof AuthenticatedWWorkspaceIdPlaybooksIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -201,10 +211,11 @@ export interface FileRouteTypes {
     | '/brokerage/connections'
     | '/brokerage/'
     | '/brokerage/oauth/callback'
-    | '/w/$workspaceId/analytics'
     | '/w/$workspaceId/'
     | '/w/$workspaceId/journal/$tradeId'
+    | '/w/$workspaceId/playbooks/$playbookId'
     | '/w/$workspaceId/journal/'
+    | '/w/$workspaceId/playbooks/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -219,10 +230,11 @@ export interface FileRouteTypes {
     | '/brokerage/connections'
     | '/brokerage'
     | '/brokerage/oauth/callback'
-    | '/w/$workspaceId/analytics'
     | '/w/$workspaceId'
     | '/w/$workspaceId/journal/$tradeId'
+    | '/w/$workspaceId/playbooks/$playbookId'
     | '/w/$workspaceId/journal'
+    | '/w/$workspaceId/playbooks'
   id:
     | '__root__'
     | '/'
@@ -239,10 +251,11 @@ export interface FileRouteTypes {
     | '/_authenticated/brokerage/connections'
     | '/_authenticated/brokerage/'
     | '/_authenticated/brokerage/oauth/callback'
-    | '/_authenticated/w/$workspaceId/analytics'
     | '/_authenticated/w/$workspaceId/'
     | '/_authenticated/w/$workspaceId/journal/$tradeId'
+    | '/_authenticated/w/$workspaceId/playbooks/$playbookId'
     | '/_authenticated/w/$workspaceId/journal/'
+    | '/_authenticated/w/$workspaceId/playbooks/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -361,13 +374,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedWWorkspaceIdIndexRouteImport
       parentRoute: typeof AuthenticatedWWorkspaceIdRouteRoute
     }
-    '/_authenticated/w/$workspaceId/analytics': {
-      id: '/_authenticated/w/$workspaceId/analytics'
-      path: '/analytics'
-      fullPath: '/w/$workspaceId/analytics'
-      preLoaderRoute: typeof AuthenticatedWWorkspaceIdAnalyticsRouteImport
-      parentRoute: typeof AuthenticatedWWorkspaceIdRouteRoute
-    }
     '/_authenticated/w/$workspaceId/journal/': {
       id: '/_authenticated/w/$workspaceId/journal/'
       path: '/journal'
@@ -382,25 +388,42 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedWWorkspaceIdJournalTradeIdRouteImport
       parentRoute: typeof AuthenticatedWWorkspaceIdRouteRoute
     }
+    '/_authenticated/w/$workspaceId/playbooks/': {
+      id: '/_authenticated/w/$workspaceId/playbooks/'
+      path: '/playbooks'
+      fullPath: '/w/$workspaceId/playbooks/'
+      preLoaderRoute: typeof AuthenticatedWWorkspaceIdPlaybooksIndexRouteImport
+      parentRoute: typeof AuthenticatedWWorkspaceIdRouteRoute
+    }
+    '/_authenticated/w/$workspaceId/playbooks/$playbookId': {
+      id: '/_authenticated/w/$workspaceId/playbooks/$playbookId'
+      path: '/playbooks/$playbookId'
+      fullPath: '/w/$workspaceId/playbooks/$playbookId'
+      preLoaderRoute: typeof AuthenticatedWWorkspaceIdPlaybooksPlaybookIdRouteImport
+      parentRoute: typeof AuthenticatedWWorkspaceIdRouteRoute
+    }
   }
 }
 
 interface AuthenticatedWWorkspaceIdRouteRouteChildren {
-  AuthenticatedWWorkspaceIdAnalyticsRoute: typeof AuthenticatedWWorkspaceIdAnalyticsRoute
   AuthenticatedWWorkspaceIdIndexRoute: typeof AuthenticatedWWorkspaceIdIndexRoute
   AuthenticatedWWorkspaceIdJournalTradeIdRoute: typeof AuthenticatedWWorkspaceIdJournalTradeIdRoute
+  AuthenticatedWWorkspaceIdPlaybooksPlaybookIdRoute: typeof AuthenticatedWWorkspaceIdPlaybooksPlaybookIdRoute
   AuthenticatedWWorkspaceIdJournalIndexRoute: typeof AuthenticatedWWorkspaceIdJournalIndexRoute
+  AuthenticatedWWorkspaceIdPlaybooksIndexRoute: typeof AuthenticatedWWorkspaceIdPlaybooksIndexRoute
 }
 
 const AuthenticatedWWorkspaceIdRouteRouteChildren: AuthenticatedWWorkspaceIdRouteRouteChildren =
   {
-    AuthenticatedWWorkspaceIdAnalyticsRoute:
-      AuthenticatedWWorkspaceIdAnalyticsRoute,
     AuthenticatedWWorkspaceIdIndexRoute: AuthenticatedWWorkspaceIdIndexRoute,
     AuthenticatedWWorkspaceIdJournalTradeIdRoute:
       AuthenticatedWWorkspaceIdJournalTradeIdRoute,
+    AuthenticatedWWorkspaceIdPlaybooksPlaybookIdRoute:
+      AuthenticatedWWorkspaceIdPlaybooksPlaybookIdRoute,
     AuthenticatedWWorkspaceIdJournalIndexRoute:
       AuthenticatedWWorkspaceIdJournalIndexRoute,
+    AuthenticatedWWorkspaceIdPlaybooksIndexRoute:
+      AuthenticatedWWorkspaceIdPlaybooksIndexRoute,
   }
 
 const AuthenticatedWWorkspaceIdRouteRouteWithChildren =

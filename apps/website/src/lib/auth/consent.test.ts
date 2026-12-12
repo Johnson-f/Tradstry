@@ -11,7 +11,7 @@ test('permissions read in Tradstry terms, most important first, identity folded 
   ])
   expect(lines.map((line) => line.title)).toEqual([
     'Read your trading journal',
-    'Add to your journal',
+    'Edit your trading journal',
     'Stay connected',
     'See your name and email address',
   ])

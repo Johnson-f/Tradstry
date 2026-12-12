@@ -1,3 +1,4 @@
+import type { PlaybookRef, Review } from './playbooks'
 import { GraphQLRequestError } from '@/lib/client/api'
 import { createNoteDocument, type NoteDocument } from './note-document'
 
@@ -88,6 +89,8 @@ export function behaviorChips(behavior: TradeBehavior): string[] {
 }
 
 export interface TradeAnnotation {
+  playbook?: PlaybookRef | null
+  playbookReview?: Review | null
   id: string
   tradeId: string
   notes: NoteDocument
@@ -299,6 +302,7 @@ export function issueTitle(code: string): string {
 }
 
 export interface AnnotationDraft {
+  review?: Review | null
   notes: NoteDocument
   edgeIds: string[]
   entryTacticIds: string[]
@@ -311,6 +315,7 @@ export interface AnnotationDraft {
 
 export function annotationDraft(annotation: TradeAnnotation | null): AnnotationDraft {
   return {
+    ...(annotation?.playbookReview ? { review: annotation.playbookReview } : {}),
     notes: annotation?.notes ?? createNoteDocument(),
     edgeIds: annotation?.edges.map((e) => e.id) ?? [],
     entryTacticIds: annotation?.entryTactics.map((t) => t.id) ?? [],
@@ -334,6 +339,9 @@ export function annotationInput(
   return {
     ok: true,
     input: {
+      ...(draft.review ? { playbookChange: {
+        action: 'ANSWER', id: draft.review.snapshot.id, version: draft.review.snapshot.version, answers: draft.review.answers,
+      } } : {}),
       notes: draft.notes,
       edgeIds: draft.edgeIds,
       entryTacticIds: draft.entryTacticIds,
