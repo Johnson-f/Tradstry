@@ -15,14 +15,13 @@ export function BehaviorTab({
   stats,
   phrase,
   workspaceId,
-  rangeStart,
+  dates,
 }: {
   stats: TradeStats
   phrase: string
   workspaceId: string
-  rangeStart: string | null
+  dates: { closedFrom: string; closedTo: string } | null
 }) {
-  const since = rangeStart ? { closedFrom: rangeStart } : {}
   const flawed = stats.byDiscipline.find((row) => row.key === 'With mistakes')
   const winHold = stats.averageWinHoldSeconds
   const lossHold = stats.averageLossHoldSeconds
@@ -98,7 +97,7 @@ export function BehaviorTab({
                         name={cost.mistake.name}
                         color={cost.mistake.color}
                         workspaceId={workspaceId}
-                        filter={{ mistakeId: cost.mistake.id, ...since }}
+                        filter={{ mistakeId: cost.mistake.id, ...dates }}
                       />
                     </TableCell>
                     <TableCell className={numericCell}>{cost.trades}</TableCell>

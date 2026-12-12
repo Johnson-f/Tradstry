@@ -28,8 +28,12 @@ test('autosave preserves edits during writes, flushes navigation, and recovers f
     const { GraphQLRequestError } = await import('@/lib/client/api');
     const { createNoteDocument, noteText } = await import('@/lib/client/trades/note-document');
     const calls = [];
+    const book = { id: 'p', version: 1, name: 'Breakout', archived: false, edges: [], entryTactics: [],
+      entryRules: [{ id: 'e', text: 'Confirm volume' }], exitRules: [], notes: createNoteDocument() };
     let annotation = null, writeGate = null, writeError = null, readError = false, active = 0, peak = 0;
     mock.module('@/lib/client/backend', () => ({ graphql: async (query, variables) => {
+      if (query.includes('query Playbooks')) return { playbooks: [book] };
+      if (query.includes('query Playbook(')) return { playbook: book };
       if (query.includes('query JournalLabels')) return { journalLabels: [] };
       if (query.includes('query TradePlans')) return { tradePlans: [] };
       if (query.includes('query Trade(')) {
@@ -44,7 +48,11 @@ test('autosave preserves edits during writes, flushes navigation, and recovers f
         if (writeGate) await writeGate;
         if (writeError) throw writeError;
         assert.equal(variables.v, annotation?.version ?? null, 'write must use the latest version');
-        annotation = { id: 'a', tradeId: 't', notes: variables.input.notes,
+        const change = variables.input.playbookChange;
+        const score = { followed: 0, broken: 0, pending: 1, notApplicable: 0 };
+        const review = change?.action === 'APPLY' ? { snapshot: book, answers: [], entry: score, exit: score, overall: score }
+          : change?.action === 'ANSWER' ? { ...annotation.playbookReview, answers: change.answers } : annotation?.playbookReview;
+        annotation = { playbook: review?.snapshot, playbookReview: review, id: 'a', tradeId: 't', notes: variables.input.notes,
           edges: [], entryTactics: [], tags: [], mistakes: [], initialStop: variables.input.initialStop,
           plannedRisk: variables.input.plannedRisk, version: (annotation?.version ?? 0) + 1,
           updatedAt: new Date().toISOString(), orphaned: false };
@@ -211,6 +219,16 @@ test('autosave preserves edits during writes, flushes navigation, and recovers f
       await act(async () => { button('Labels').click(); await wait(); });
       await settle(850);
       assert.equal(annotation.initialStop, '9.50', 'valid trade details save after switching tabs');
+      await act(async () => { button('Choose playbook').click(); await wait(); });
+      await act(async () => { button('Breakout').click(); await wait(); });
+      await settle();
+      await act(async () => { button('Apply playbook').click(); await wait(); });
+      await settle();
+      await act(async () => { button('Followed').click(); await wait(); });
+      await act(async () => { assert.equal(await flush(), true); });
+      assert.deepEqual(annotation.playbookReview.answers, [{ ruleId: 'e', state: 'FOLLOWED' }]);
+      assert.equal(annotation.initialStop, '9.50');
+      assert.equal(noteText(annotation.notes), 'Phone again');
       await act(async () => { button('Done').click(); await wait(); });
     } finally {
       await act(async () => { root.unmount(); await wait(); });

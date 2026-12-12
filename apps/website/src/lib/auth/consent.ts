@@ -9,11 +9,11 @@ const IDENTITY_SCOPES = new Set(['openid', 'profile', 'email', 'phone'])
 const PERMISSIONS: Record<string, Permission> = {
   'tradstry:read': {
     title: 'Read your trading journal',
-    detail: 'Trades, journal notes, labels, plans and analytics, across your workspaces.',
+    detail: 'See balances, trades, notes, playbooks, review answers, labels, plans and analytics across your workspaces.',
   },
   'tradstry:write': {
-    title: 'Add to your journal',
-    detail: 'Add notes and labels to trades, and save trade plans. It never deletes what you wrote.',
+    title: 'Edit your trading journal',
+    detail: 'Append notes, change trade risk and reviews, save or link plans, and create, edit or archive shared labels and playbooks. This app cannot place orders.',
   },
   offline_access: {
     title: 'Stay connected',

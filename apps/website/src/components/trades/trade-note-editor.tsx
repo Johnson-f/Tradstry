@@ -13,7 +13,15 @@ import { RichTextPlugin } from '@lexical/react/LexicalRichTextPlugin'
 import { TablePlugin } from '@lexical/react/LexicalTablePlugin'
 import { useLexicalSubscription } from '@lexical/react/useLexicalSubscription'
 import { $unwrapNode, mergeRegister } from '@lexical/utils'
-import { $getRoot, $getState, $setState, createState, SKIP_DOM_SELECTION_TAG, TextNode, type LexicalEditor } from 'lexical'
+import {
+  $getRoot,
+  $getState,
+  $setState,
+  createState,
+  SKIP_DOM_SELECTION_TAG,
+  TextNode,
+  type LexicalEditor,
+} from 'lexical'
 import { useEffect, useRef, useState } from 'react'
 import { NOTE_NODES, NOTE_THEME } from '@/components/trades/note-editor-config'
 import { NoteEditorToolbar } from '@/components/trades/note-editor-toolbar'
@@ -35,24 +43,29 @@ import {
 
 const SHORTCUTS = [HEADING, QUOTE, UNORDERED_LIST, ORDERED_LIST, ...TEXT_FORMAT_TRANSFORMERS, LINK]
 
-const titleState = createState('title', { parse: (value) => typeof value === 'string' ? value : '' })
+const titleState = createState('title', { parse: (value) => (typeof value === 'string' ? value : '') })
 const $readTitle = () => $getState($getRoot(), titleState)
 
 function titleSubscription(editor: LexicalEditor) {
   return {
     initialValueFn: () => editor.getEditorState().read($readTitle),
-    subscribe: (update: (title: string) => void) => editor.registerUpdateListener(({ editorState }) => {
-      update(editorState.read($readTitle))
-    }),
+    subscribe: (update: (title: string) => void) =>
+      editor.registerUpdateListener(({ editorState }) => {
+        update(editorState.read($readTitle))
+      }),
   }
 }
 
 function NoteTitle({ disabled }: { disabled: boolean }) {
   const [editor] = useLexicalComposerContext()
   const title = useLexicalSubscription(titleSubscription)
-  const setTitle = (value: string) => editor.update(() => {
-    $setState($getRoot(), titleState, value)
-  }, { discrete: true, tag: SKIP_DOM_SELECTION_TAG })
+  const setTitle = (value: string) =>
+    editor.update(
+      () => {
+        $setState($getRoot(), titleState, value)
+      },
+      { discrete: true, tag: SKIP_DOM_SELECTION_TAG },
+    )
 
   return (
     <h3 aria-label={title || 'Trade Notes'}>
@@ -79,7 +92,7 @@ function NoteTitle({ disabled }: { disabled: boolean }) {
   )
 }
 
-function EditingPlugin({ disabled }: { disabled: boolean }) {
+function EditingPlugin({ disabled, playbook }: { disabled: boolean; playbook: boolean }) {
   const [editor] = useLexicalComposerContext()
   useEffect(() => {
     editor.setEditable(!disabled)
@@ -87,7 +100,7 @@ function EditingPlugin({ disabled }: { disabled: boolean }) {
   useEffect(
     () =>
       mergeRegister(
-        registerFillMentions(editor),
+        playbook ? () => {} : registerFillMentions(editor),
         editor.registerNodeTransform(TextNode, (node) => {
           // Keep semantic formatting from pasted content, not arbitrary inline CSS.
           if (node.getStyle()) node.setStyle('')
@@ -104,30 +117,38 @@ function EditingPlugin({ disabled }: { disabled: boolean }) {
           if (node.getRel() !== 'noopener noreferrer') node.setRel('noopener noreferrer')
         }),
       ),
-    [editor],
+    [editor, playbook],
   )
   return null
 }
 
-export function TradeNoteEditor({
-  workspaceId,
-  imageFlushRef,
-  tradeId,
-  fills,
-  initialValue,
-  disabled,
-  onChange,
-  onError,
-}: {
-  workspaceId: string
-  imageFlushRef?: ImageFlushRef
-  tradeId: string
-  fills: TradeFill[]
+type NoteProps = {
   initialValue: NoteDocument
   disabled: boolean
   onChange: (document: NoteDocument) => void
   onError: (message: string) => void
-}) {
+}
+
+type TradeContext = {
+  workspaceId: string
+  tradeId: string
+  fills: TradeFill[]
+  imageFlushRef?: ImageFlushRef
+}
+
+export function TradeNoteEditor({ workspaceId, tradeId, fills, imageFlushRef, ...props }: NoteProps & TradeContext) {
+  return (
+    <NoteImageScope.Provider value={{ workspaceId, tradeId }}>
+      <NoteBody {...props} trade={{ workspaceId, tradeId, fills, imageFlushRef }} />
+    </NoteImageScope.Provider>
+  )
+}
+
+export function PlaybookNotes(props: NoteProps) {
+  return <NoteBody {...props} />
+}
+
+function NoteBody({ trade, initialValue, disabled, onChange, onError }: NoteProps & { trade?: TradeContext }) {
   const callbacks = useRef({ onChange, onError })
   useEffect(() => {
     callbacks.current = { onChange, onError }
@@ -137,8 +158,8 @@ export function TradeNoteEditor({
   const [characters, setCharacters] = useState(() => Array.from(noteText(initialValue)).length)
   const last = useRef(noteKey(initialValue))
   const [config] = useState<InitialConfigType>(() => ({
-    namespace: 'tradstry-trade-note',
-    nodes: NOTE_NODES,
+    namespace: trade ? 'tradstry-trade-note' : 'tradstry-playbook',
+    nodes: trade ? NOTE_NODES : NOTE_NODES.filter((node) => node.getType() !== 'note-image'),
     theme: NOTE_THEME,
     editable: !disabled,
     editorState: JSON.stringify(initialValue),
@@ -161,67 +182,85 @@ export function TradeNoteEditor({
   }
 
   return (
-    <NoteImageScope.Provider value={{ workspaceId, tradeId }}>
-      <LexicalComposer initialConfig={config}>
-        <NoteTitle disabled={disabled} />
-        <div className="mt-4">
-          <NoteEditorToolbar disabled={disabled} />
-          <div className="relative">
-            <RichTextPlugin
-              contentEditable={
-                <ContentEditable
-                  aria-label="Trade notes"
-                  aria-multiline="true"
-                  spellCheck
-                  className="min-h-64 break-words py-4 text-[15px] leading-7 outline-none [&_li::marker]:text-muted-foreground [&_[data-fill-mention]]:cursor-pointer [&_[data-fill-mention]]:box-decoration-clone [&_[data-fill-mention]]:rounded-md [&_[data-fill-mention]]:bg-accent [&_[data-fill-mention]]:px-1 [&_[data-fill-mention]]:font-medium [&_[data-fill-mention]:hover]:underline [&_[data-fill-mention]:focus-visible]:outline-2"
-                  onClick={(event) => {
-                    if (event.target instanceof Element && event.target.closest('a')) event.preventDefault()
-                  }}
-                />
-              }
-              placeholder={
+    <LexicalComposer initialConfig={config}>
+      {trade && <NoteTitle disabled={disabled} />}
+      <div className={trade ? 'mt-4' : 'min-w-0'}>
+        {(trade || !disabled) && <NoteEditorToolbar disabled={disabled} />}
+        <div className="relative">
+          <RichTextPlugin
+            contentEditable={
+              <ContentEditable
+                aria-label={trade ? 'Trade notes' : 'Playbook notes'}
+                onPasteCapture={
+                  trade
+                    ? undefined
+                    : (event) => {
+                        const data = event.clipboardData
+                        if (
+                          data.files.length ||
+                          data.getData('application/x-lexical-editor').includes('fillReference') ||
+                          /<img|data-fill-mention/i.test(data.getData('text/html'))
+                        ) {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          onError('Paste text without images or trade fills.')
+                        }
+                      }
+                }
+                aria-multiline="true"
+                spellCheck
+                className={`${trade ? 'min-h-64' : disabled ? '' : 'min-h-32'} break-words py-4 text-[15px] leading-7 outline-none [&_li::marker]:text-muted-foreground [&_[data-fill-mention]]:cursor-pointer [&_[data-fill-mention]]:box-decoration-clone [&_[data-fill-mention]]:rounded-md [&_[data-fill-mention]]:bg-accent [&_[data-fill-mention]]:px-1 [&_[data-fill-mention]]:font-medium [&_[data-fill-mention]:hover]:underline [&_[data-fill-mention]:focus-visible]:outline-2`}
+                onClick={(event) => {
+                  if (event.target instanceof Element && event.target.closest('a')) event.preventDefault()
+                }}
+              />
+            }
+            placeholder={
+              !trade && disabled ? null : (
                 <div className="pointer-events-none absolute top-4 left-0 text-[15px] leading-7 text-muted-foreground/70">
-                  Write about this trade… Type @ for fills or / for blocks.
+                  {trade
+                    ? 'Write about this trade… Type @ for fills or / for blocks.'
+                    : 'When does this setup work best?'}
                 </div>
-              }
-              ErrorBoundary={LexicalErrorBoundary}
-            />
-            <NoteTableActions disabled={disabled} />
-            <NoteTableEdges disabled={disabled} />
-          </div>
-          {characters > MAX_NOTE_CHARACTERS * 0.9 && (
-            <p
-              className={`mt-2 text-right text-xs tabular-nums ${characters > MAX_NOTE_CHARACTERS ? 'text-destructive' : 'text-muted-foreground'}`}
-            >
-              {characters.toLocaleString()} / {MAX_NOTE_CHARACTERS.toLocaleString()}
-            </p>
-          )}
+              )
+            }
+            ErrorBoundary={LexicalErrorBoundary}
+          />
+          <NoteTableActions disabled={disabled} />
+          <NoteTableEdges disabled={disabled} />
         </div>
-        <HistoryPlugin />
-        <ListPlugin />
-        <TablePlugin hasCellMerge={false} hasCellBackgroundColor={false} hasHorizontalScroll />
-        <NoteInsertMenu tradeId={tradeId} fills={fills} />
-        <PasteNoteImagePlugin flushRef={imageFlushRef} />
-        <LinkPlugin
-          validateUrl={(url) => safeNoteUrl(url) !== null}
-          attributes={{ target: '_blank', rel: 'noopener noreferrer' }}
-        />
-        <MarkdownShortcutPlugin transformers={SHORTCUTS} />
-        <EditingPlugin disabled={disabled} />
-        <OnChangePlugin
-          ignoreSelectionChange
-          ignoreHistoryMergeTagChange={false}
-          onChange={(state) => {
-            if (failed.current) return
-            const document = state.toJSON()
-            const key = noteKey(document)
-            if (key === last.current) return
-            last.current = key
-            setCharacters(Array.from(noteText(document)).length)
-            callbacks.current.onChange(document)
-          }}
-        />
-      </LexicalComposer>
-    </NoteImageScope.Provider>
+        {characters > MAX_NOTE_CHARACTERS * 0.9 && (
+          <p
+            className={`mt-2 text-right text-xs tabular-nums ${characters > MAX_NOTE_CHARACTERS ? 'text-destructive' : 'text-muted-foreground'}`}
+          >
+            {characters.toLocaleString()} / {MAX_NOTE_CHARACTERS.toLocaleString()}
+          </p>
+        )}
+      </div>
+      <HistoryPlugin />
+      <ListPlugin />
+      <TablePlugin hasCellMerge={false} hasCellBackgroundColor={false} hasHorizontalScroll />
+      {trade && <NoteInsertMenu tradeId={trade.tradeId} fills={trade.fills} />}
+      {trade && <PasteNoteImagePlugin flushRef={trade.imageFlushRef} />}
+      <LinkPlugin
+        validateUrl={(url) => safeNoteUrl(url) !== null}
+        attributes={{ target: '_blank', rel: 'noopener noreferrer' }}
+      />
+      <MarkdownShortcutPlugin transformers={SHORTCUTS} />
+      <EditingPlugin disabled={disabled} playbook={!trade} />
+      <OnChangePlugin
+        ignoreSelectionChange
+        ignoreHistoryMergeTagChange={false}
+        onChange={(state) => {
+          if (failed.current) return
+          const document = state.toJSON()
+          const key = noteKey(document)
+          if (key === last.current) return
+          last.current = key
+          setCharacters(Array.from(noteText(document)).length)
+          callbacks.current.onChange(document)
+        }}
+      />
+    </LexicalComposer>
   )
 }

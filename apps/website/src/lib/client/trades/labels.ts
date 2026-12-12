@@ -13,6 +13,7 @@ export interface JournalLabel {
   position: number
   archived: boolean
   tradeCount: number
+  playbookCount: number
 }
 
 export interface LabelInput {
@@ -22,7 +23,7 @@ export interface LabelInput {
   position?: number | null
 }
 
-const LABEL_FIELDS = 'id kind name description color position archived tradeCount'
+const LABEL_FIELDS = 'id kind name description color position archived tradeCount playbookCount'
 
 /** The user's whole catalog, archived labels included; filter by kind on the client. */
 export function useJournalLabels() {

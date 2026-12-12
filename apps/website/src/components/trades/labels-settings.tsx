@@ -3,6 +3,7 @@ import {
   ArchiveRestore,
   ArrowDown,
   ArrowUp,
+  Check,
   Combine,
   CircleAlert,
   LoaderCircle,
@@ -14,6 +15,7 @@ import {
   Tag,
   Target,
   Trash2,
+  X,
   type LucideIcon,
 } from 'lucide-react'
 import { useId, useRef, useState } from 'react'
@@ -31,8 +33,6 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent } from '@/components/ui/card'
-import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
   DialogContent,
@@ -70,9 +70,7 @@ const KINDS: Array<{
   kind: LabelKind
   title: string
   singular: string
-  description: string
   summary: string
-  example: string
   examples: string[]
   icon: LucideIcon
 }> = [
@@ -80,8 +78,6 @@ const KINDS: Array<{
     kind: 'EDGE',
     title: 'Edges',
     singular: 'edge',
-    description: 'What gave the trade an advantage. Any number per trade.',
-    example: 'Strong relative volume',
     summary: 'What gave the trade an advantage.',
     examples: ['Strong relative volume', 'Clean break of resistance', 'Sector strength'],
     icon: Target,
@@ -90,8 +86,6 @@ const KINDS: Array<{
     kind: 'ENTRY_TACTIC',
     title: 'Entry tactics',
     singular: 'entry tactic',
-    description: 'What triggered your entry. Any number per trade.',
-    example: 'Breakout retest',
     summary: 'What triggered your entry.',
     examples: ['Breakout retest', 'Pullback to VWAP', 'Limit at support'],
     icon: MousePointer2,
@@ -100,8 +94,6 @@ const KINDS: Array<{
     kind: 'TAG',
     title: 'Tags',
     singular: 'tag',
-    description: 'Market context worth comparing, such as a catalyst or conditions. Any number per trade.',
-    example: 'Earnings',
     summary: 'Market context you want to find and compare later.',
     examples: ['Earnings', 'Low float', 'Market open'],
     icon: Tag,
@@ -110,8 +102,6 @@ const KINDS: Array<{
     kind: 'MISTAKE',
     title: 'Mistakes',
     singular: 'mistake',
-    description: 'What went wrong in execution. Insights show what each one cost.',
-    example: 'Chased the entry',
     summary: 'Habits you want to notice and improve.',
     examples: ['Chased the entry', 'Moved my stop', 'Oversized'],
     icon: CircleAlert,
@@ -123,73 +113,248 @@ const dialogClass =
   'max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] overflow-y-auto font-[Arial,Helvetica,sans-serif] data-open:animate-none data-closed:animate-none'
 
 export function JournalLabelsSettings({
-  showHeading = true,
-  layout = 'stacked',
+  layout = 'grouped',
+  searchRef,
 }: {
-  showHeading?: boolean
-  layout?: 'stacked' | 'tabs'
+  layout?: 'grouped' | 'tabs'
+  searchRef?: React.RefObject<HTMLInputElement | null>
 }) {
-  const labels = useJournalLabels()
-  const [showArchived, setShowArchived] = useState(false)
-  const archivedCount = (labels.data ?? []).filter((l) => l.archived).length
+  const catalog = useJournalLabels()
+  if (layout === 'tabs') return <TabbedLabelsManager catalog={catalog} />
+  return <LabelList catalog={catalog} searchRef={searchRef} />
+}
 
-  if (layout === 'tabs') return <TabbedLabelsManager catalog={labels} />
+function LabelList({
+  catalog,
+  searchRef,
+}: {
+  catalog: ReturnType<typeof useJournalLabels>
+  searchRef?: React.RefObject<HTMLInputElement | null>
+}) {
+  const [showArchived, setShowArchived] = useState(false)
+  const [text, setText] = useState('')
+  const [adding, setAdding] = useState<LabelKind | null>(null)
+  const create = useCreateLabel()
+  const viewport = useRef<HTMLDivElement>(null)
+  const choices = useRef<HTMLDivElement>(null)
+  const category = KINDS.find((c) => c.kind === adding)
+  const name = text.trim().replace(/\s+/g, ' ')
+  const term = category ? '' : name.toLocaleLowerCase()
+  const labels = catalog.data ?? []
+  const archived = labels.filter((label) => label.archived).length
+  const groups = KINDS.map((group) => {
+    const all = labelsOf(labels, group.kind)
+    const active = all.filter((label) => !label.archived)
+    const visible = (showArchived ? all : active).filter(
+      (label) => label.name.toLocaleLowerCase().includes(term) || label.description.toLocaleLowerCase().includes(term),
+    )
+    return { ...group, active, visible }
+  })
+  const matches = groups.some((group) => group.visible.length)
+  const unavailable = catalog.isPending || catalog.isError || create.isPending
+
+  function choose(kind: LabelKind | null) {
+    if (create.isPending) return
+    setAdding(kind)
+    if (!kind) setText('')
+    create.reset()
+    searchRef?.current?.focus()
+  }
+
+  function add(kind: LabelKind) {
+    if (!name || unavailable) return
+    create.mutate(
+      { kind, input: { name }, reuse: false },
+      {
+        onSuccess: (id) => {
+          setText('')
+          searchRef?.current?.focus()
+          requestAnimationFrame(() => {
+            viewport.current?.querySelector(`[data-label-id="${id}"]`)?.scrollIntoView({ block: 'nearest' })
+          })
+        },
+      },
+    )
+  }
 
   return (
-    <section
-      aria-labelledby={showHeading ? 'labels-heading' : undefined}
-      aria-label={showHeading ? undefined : 'Journal labels'}
-      className="space-y-5"
-    >
-      {(showHeading || archivedCount > 0) && (
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-          {showHeading && (
-            <div className="space-y-2">
-              <h2 id="labels-heading" className="text-lg font-semibold tracking-tight">
-                Journal labels
-              </h2>
-              <p className="max-w-110 text-sm leading-relaxed text-muted-foreground">
-                Labels are shared by all your workspaces. Renaming one updates every trade that uses it.
-              </p>
-            </div>
-          )}
-          {archivedCount > 0 && (
-            <label className="flex shrink-0 cursor-pointer items-center gap-2 text-sm text-muted-foreground">
-              <Checkbox checked={showArchived} onCheckedChange={(checked) => setShowArchived(checked === true)} />
-              Show archived ({archivedCount})
-            </label>
+    <>
+      <div className="shrink-0 border-b px-4 pt-4 pb-3 sm:px-6">
+        <div className="flex items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg bg-muted/60 px-3 ring-1 ring-inset ring-border/60 focus-within:ring-foreground/30">
+            {category ? (
+              <button
+                type="button"
+                className="flex shrink-0 items-center gap-1 rounded-md bg-background px-2 py-1 text-xs font-medium shadow-xs ring-1 ring-border"
+                aria-label="Back to search"
+                disabled={create.isPending}
+                onClick={() => choose(null)}
+              >
+                {category.title}
+                <X className="size-3" aria-hidden />
+              </button>
+            ) : (
+              <Search className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+            )}
+            <input
+              ref={searchRef}
+              aria-label={category ? `New ${category.singular}` : 'Search all labels'}
+              placeholder={category ? 'Name…' : 'Find or create a label…'}
+              className="h-10 min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+              value={text}
+              maxLength={category ? 60 : undefined}
+              readOnly={create.isPending}
+              onChange={(event) => {
+                setText(event.target.value)
+                if (create.isError || create.isSuccess) create.reset()
+                if (!category && viewport.current) viewport.current.scrollTop = 0
+              }}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing) return
+                if (event.key === 'Escape' && (text || category)) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  choose(null)
+                } else if (event.key === 'Enter') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  if (category) add(category.kind)
+                  else choices.current?.querySelector<HTMLButtonElement>('button:enabled')?.focus()
+                }
+              }}
+            />
+            {!category && text && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label="Clear search"
+                disabled={create.isPending}
+                onClick={() => choose(null)}
+              >
+                <X />
+              </Button>
+            )}
+          </div>
+          {category ? (
+            <Button type="button" className="h-10" disabled={!name || unavailable} onClick={() => add(category.kind)}>
+              {create.isPending ? <LoaderCircle className="animate-spin" /> : <Plus />}Add
+            </Button>
+          ) : (
+            archived > 0 && (
+              <Button
+                type="button"
+                variant={showArchived ? 'secondary' : 'outline'}
+                className="h-10 max-sm:w-10 max-sm:px-0"
+                aria-pressed={showArchived}
+                title={showArchived ? 'Hide archived' : 'Show archived'}
+                onClick={() => setShowArchived(!showArchived)}
+              >
+                <Archive aria-hidden />
+                <span className="max-sm:sr-only">Archived ({archived})</span>
+              </Button>
+            )
           )}
         </div>
-      )}
-
-      {labels.isPending ? (
-        <Card className="gap-0 py-0">
-          <CardContent role="status" className="space-y-3 p-5">
+        {term && name.length <= 60 && !catalog.isPending && !catalog.isError && (
+          <div ref={choices} className="mt-3 flex flex-wrap items-center gap-1.5 text-xs">
+            <span className="mr-1 text-muted-foreground">Create as</span>
+            {groups.map(({ kind, singular, icon: Icon, active }) => {
+              const exists = active.some((label) => label.name.toLocaleLowerCase() === term)
+              return (
+                <Button
+                  key={kind}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="text-xs"
+                  title={exists ? 'Already exists' : undefined}
+                  disabled={exists || create.isPending}
+                  onClick={() => add(kind)}
+                >
+                  {create.isPending && create.variables.kind === kind ? (
+                    <LoaderCircle className="animate-spin" />
+                  ) : (
+                    <Icon aria-hidden />
+                  )}
+                  {singular[0].toUpperCase() + singular.slice(1)}
+                </Button>
+              )
+            })}
+          </div>
+        )}
+        {create.isError && (
+          <p role="alert" className="mt-2 text-xs text-destructive">
+            {tradeErrorMessage(create.error, 'Could not add this label.')}
+          </p>
+        )}
+        <span role="status" className="sr-only">
+          {create.isSuccess ? 'Label added.' : ''}
+        </span>
+      </div>
+      <ScrollArea
+        viewportRef={viewport}
+        className="flex min-h-0 flex-col overflow-hidden [&>[data-slot=scroll-area-viewport]]:overscroll-contain"
+      >
+        {catalog.isPending ? (
+          <div role="status" className="space-y-3 p-5">
             <span className="sr-only">Loading labels…</span>
-            <Skeleton className="h-4 w-40" />
-            <Skeleton className="h-4 w-56" />
-          </CardContent>
-        </Card>
-      ) : labels.isError ? (
-        <Card>
-          <CardContent role="alert" className="space-y-3">
-            <p className="text-sm text-muted-foreground">Couldn’t load your labels. Please try again.</p>
-            <Button variant="outline" disabled={labels.isFetching} onClick={() => void labels.refetch()}>
+            {KINDS.map(({ kind }) => (
+              <Skeleton key={kind} className="h-9" />
+            ))}
+          </div>
+        ) : catalog.isError ? (
+          <div role="alert" className="flex flex-wrap items-center justify-center gap-3 p-6">
+            Couldn’t load your labels.
+            <Button variant="outline" disabled={catalog.isFetching} onClick={() => void catalog.refetch()}>
               Try again
             </Button>
-          </CardContent>
-        </Card>
-      ) : (
-        KINDS.map((kind) => (
-          <KindSection
-            key={kind.kind}
-            {...kind}
-            labels={labelsOf(labels.data, kind.kind).filter((l) => showArchived || !l.archived)}
-            active={labelsOf(labels.data, kind.kind).filter((l) => !l.archived)}
-          />
-        ))
-      )}
-    </section>
+          </div>
+        ) : term && !matches ? (
+          <p role="status" className="py-10 text-center text-sm text-muted-foreground">
+            No matching labels
+          </p>
+        ) : (
+          <div className="divide-y divide-border/65 px-4 sm:px-6">
+            {groups.map(({ kind, title, singular, active, visible, icon: Icon }) => {
+              if (term && !visible.length) return null
+              return (
+                <section key={kind} className="py-2.5">
+                  <div className="flex h-8 items-center justify-between gap-2">
+                    <h3 className="flex items-center gap-2 text-[13px] font-semibold">
+                      <Icon className="size-4 text-muted-foreground" aria-hidden />
+                      {title}
+                      <span className="text-xs font-normal text-muted-foreground tabular-nums">{visible.length}</span>
+                    </h3>
+                    {!term && (
+                      <Button
+                        type="button"
+                        size="icon-sm"
+                        variant="ghost"
+                        className="text-muted-foreground"
+                        title={`Add ${singular}`}
+                        aria-label={`Add ${singular}`}
+                        disabled={create.isPending}
+                        onClick={() => choose(kind)}
+                      >
+                        <Plus aria-hidden />
+                      </Button>
+                    )}
+                  </div>
+                  {visible.length > 0 && (
+                    <ul aria-label={title}>
+                      {visible.map((label) => (
+                        <LabelRow key={label.id} label={label} singular={singular} active={active} />
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              )
+            })}
+          </div>
+        )}
+      </ScrollArea>
+    </>
   )
 }
 
@@ -211,12 +376,7 @@ function TabbedLabelsManager({ catalog }: { catalog: ReturnType<typeof useJourna
         </TabsList>
       </div>
       {KINDS.map((category) => (
-        <TabsContent
-          key={category.kind}
-          value={category.kind}
-          keepMounted
-          className="flex min-h-0 flex-col"
-        >
+        <TabsContent key={category.kind} value={category.kind} keepMounted className="flex min-h-0 flex-col">
           <LabelCategoryPanel category={category} catalog={catalog} />
         </TabsContent>
       ))}
@@ -423,78 +583,66 @@ function LabelCategoryPanel({
   )
 }
 
-function KindSection({
-  kind,
-  title,
-  singular,
-  description,
-  example,
-  labels,
-  active,
-}: (typeof KINDS)[number] & { labels: JournalLabel[]; active: JournalLabel[] }) {
-  const id = useId()
-  const create = useCreateLabel()
-  const [name, setName] = useState('')
-
+function RenameLabel({ label, onClose }: { label: JournalLabel; onClose: () => void }) {
+  const [name, setName] = useState(label.name)
+  const update = useUpdateLabel()
   return (
-    <section aria-labelledby={`${id}-heading`} className="space-y-2">
-      <div>
-        <h3 id={`${id}-heading`} className="text-[13px] font-medium">
-          {title}
-        </h3>
-        <p className="mt-0.5 text-[13px] text-muted-foreground">{description}</p>
+    <form
+      className="py-1.5 sm:pl-6"
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
+          event.preventDefault()
+          event.stopPropagation()
+          if (!update.isPending) onClose()
+        }
+      }}
+      onSubmit={(event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        if (!name.trim() || update.isPending) return
+        if (name.trim() === label.name) return onClose()
+        update.mutate(
+          {
+            id: label.id,
+            input: { name, description: label.description, color: label.color, position: label.position },
+          },
+          { onSuccess: onClose },
+        )
+      }}
+    >
+      <div className="flex items-center gap-1.5">
+        <Input
+          autoFocus
+          aria-label={`Rename ${label.name}`}
+          value={name}
+          maxLength={60}
+          readOnly={update.isPending}
+          onFocus={(event) => event.currentTarget.select()}
+          onChange={(event) => {
+            setName(event.target.value)
+            if (update.isError) update.reset()
+          }}
+        />
+        <Button type="submit" size="icon-sm" aria-label="Save name" disabled={update.isPending || !name.trim()}>
+          {update.isPending ? <LoaderCircle className="animate-spin" /> : <Check />}
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          disabled={update.isPending}
+          aria-label="Cancel rename"
+          onClick={onClose}
+        >
+          <X />
+        </Button>
       </div>
-      <Card className="gap-0 py-0">
-        <CardContent className="p-0">
-          {labels.length > 0 && (
-            <ul aria-label={title} className="divide-y divide-border/70 border-b border-border/70">
-              {labels.map((label) => (
-                <LabelRow key={label.id} label={label} singular={singular} active={active} />
-              ))}
-            </ul>
-          )}
-          <form
-            className="flex gap-2 px-4 py-3 sm:px-5"
-            onSubmit={(event) => {
-              event.preventDefault()
-              if (!name.trim() || create.isPending) return
-              create.mutate({ kind, input: { name }, reuse: false }, { onSuccess: () => setName('') })
-            }}
-          >
-            <Label htmlFor={`${id}-new`} className="sr-only">
-              New {singular}
-            </Label>
-            <Input
-              id={`${id}-new`}
-              value={name}
-              maxLength={60}
-              placeholder={labels.length ? `New ${singular}` : example}
-              disabled={create.isPending}
-              onChange={(event) => {
-                setName(event.target.value)
-                if (create.isError) create.reset()
-              }}
-              className="h-8 min-w-0 flex-1"
-            />
-            <Button
-              type="submit"
-              variant="secondary"
-              size="sm"
-              className="h-8"
-              disabled={!name.trim() || create.isPending}
-            >
-              {create.isPending ? <LoaderCircle className="animate-spin" aria-hidden /> : <Plus aria-hidden />}
-              Add
-            </Button>
-          </form>
-          {create.isError && (
-            <p role="alert" className="px-5 pb-3 text-sm text-destructive">
-              {tradeErrorMessage(create.error, `Could not add that ${singular}.`)}
-            </p>
-          )}
-        </CardContent>
-      </Card>
-    </section>
+      {update.isError && (
+        <p role="alert" className="mt-2 text-xs text-destructive">
+          {tradeErrorMessage(update.error, 'Could not rename this label.')}
+        </p>
+      )}
+    </form>
   )
 }
 
@@ -511,6 +659,8 @@ function LabelRow({
 }) {
   const archive = useArchiveLabel()
   const update = useUpdateLabel()
+  const [renaming, setRenaming] = useState(false)
+  const nameButton = useRef<HTMLButtonElement>(null)
   const [dialog, setDialog] = useState<'edit' | 'merge' | 'delete' | null>(null)
   const index = active.findIndex((l) => l.id === label.id)
   const move = (offset: number) => {
@@ -528,29 +678,101 @@ function LabelRow({
     ])
   }
   const error = archive.error ?? update.error
+  const usage =
+    `${label.tradeCount} ${label.tradeCount === 1 ? 'trade' : 'trades'}` +
+    (label.playbookCount > 0 ? ` · ${label.playbookCount} ${label.playbookCount === 1 ? 'playbook' : 'playbooks'}` : '')
+  const archiveAction = label.archived ? 'Restore' : 'Archive'
+  if (renaming)
+    return (
+      <li>
+        <RenameLabel
+          label={label}
+          onClose={() => {
+            setRenaming(false)
+            requestAnimationFrame(() => nameButton.current?.focus())
+          }}
+        />
+      </li>
+    )
 
   return (
-    <li className="px-4 py-3 sm:px-5">
-      <div className="flex items-center gap-3">
+    <li
+      data-label-id={label.id}
+      className={
+        Icon ? 'px-4 py-3 sm:px-5' : 'group/row -mx-1.5 rounded-lg px-1.5 hover:bg-muted/55 focus-within:bg-muted/55'
+      }
+    >
+      <div className={Icon ? 'flex items-center gap-3' : 'flex items-center gap-1'}>
         {Icon ? (
-          <Icon className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.5} aria-hidden />
+          <>
+            <Icon className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.5} aria-hidden />
+            <div className="min-w-0 flex-1">
+              <p className="flex items-center gap-2 text-sm font-medium">
+                <span className="truncate">{label.name}</span>
+                {label.archived && (
+                  <Badge variant="outline" className="font-normal">
+                    Archived
+                  </Badge>
+                )}
+              </p>
+              {label.description && (
+                <p className="mt-0.5 truncate text-xs text-muted-foreground">{label.description}</p>
+              )}
+            </div>
+            <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{usage}</span>
+          </>
         ) : (
-          <LabelDot color={label.color} />
+          <>
+            <button
+              type="button"
+              ref={nameButton}
+              title={`Rename ${label.name}`}
+              aria-label={`Rename ${label.name}`}
+              disabled={archive.isPending}
+              className="group/name flex min-h-10 min-w-0 flex-1 items-center gap-2 rounded-md py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring sm:pl-6"
+              onClick={() => setRenaming(true)}
+            >
+              {label.color && <LabelDot color={label.color} />}
+              <span className="min-w-0 flex-1">
+                <span className="flex min-w-0 items-center gap-1.5 text-sm">
+                  <span className="truncate">{label.name}</span>
+                  {label.archived && (
+                    <Badge variant="outline" className="text-[11px] font-normal">
+                      Archived
+                    </Badge>
+                  )}
+                  <Pencil
+                    className="size-3 shrink-0 text-muted-foreground opacity-0 group-hover/name:opacity-100 group-focus-visible/name:opacity-100"
+                    aria-hidden
+                  />
+                </span>
+                {label.description && (
+                  <span className="block truncate text-xs text-muted-foreground">{label.description}</span>
+                )}
+                <span className="block text-xs text-muted-foreground tabular-nums sm:hidden">{usage}</span>
+              </span>
+            </button>
+            <span className="hidden shrink-0 text-xs text-muted-foreground tabular-nums sm:block">{usage}</span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="text-muted-foreground [@media(hover:hover)]:opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
+              title={archiveAction}
+              aria-label={`${archiveAction} ${label.name}`}
+              disabled={archive.isPending}
+              onClick={() => archive.mutate({ id: label.id, archived: !label.archived })}
+            >
+              {archive.isPending ? (
+                <LoaderCircle className="animate-spin" />
+              ) : label.archived ? (
+                <ArchiveRestore />
+              ) : (
+                <Archive />
+              )}
+            </Button>
+          </>
         )}
-        <div className="min-w-0 flex-1">
-          <p className="flex items-center gap-2 text-sm font-medium">
-            <span className="truncate">{label.name}</span>
-            {label.archived && (
-              <Badge variant="outline" className="font-normal">
-                Archived
-              </Badge>
-            )}
-          </p>
-          {label.description && <p className="mt-0.5 truncate text-xs text-muted-foreground">{label.description}</p>}
-        </div>
-        <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-          {label.tradeCount} {label.tradeCount === 1 ? 'trade' : 'trades'}
-        </span>
         <DropdownMenu>
           <DropdownMenuTrigger
             aria-label={`Actions for ${label.name}`}
@@ -589,29 +811,31 @@ function LabelRow({
                   </DropdownMenuItem>
                 </>
               )}
-              <DropdownMenuItem
-                className="min-h-9 gap-2.5 px-2"
-                disabled={archive.isPending}
-                onClick={() => archive.mutate({ id: label.id, archived: !label.archived })}
-              >
-                {label.archived ? (
-                  <ArchiveRestore className="size-4" aria-hidden />
-                ) : (
-                  <Archive className="size-4" aria-hidden />
-                )}
-                {label.archived ? 'Unarchive' : 'Archive'}
-              </DropdownMenuItem>
+              {Icon && (
+                <DropdownMenuItem
+                  className="min-h-9 gap-2.5 px-2"
+                  disabled={archive.isPending}
+                  onClick={() => archive.mutate({ id: label.id, archived: !label.archived })}
+                >
+                  {label.archived ? (
+                    <ArchiveRestore className="size-4" aria-hidden />
+                  ) : (
+                    <Archive className="size-4" aria-hidden />
+                  )}
+                  {label.archived ? 'Unarchive' : 'Archive'}
+                </DropdownMenuItem>
+              )}
               <DropdownMenuSeparator />
               <DropdownMenuItem
                 variant="destructive"
-                disabled={label.tradeCount > 0}
+                disabled={label.tradeCount > 0 || label.playbookCount > 0}
                 className="min-h-9 gap-2.5 px-2"
                 onClick={() => setDialog('delete')}
               >
                 <Trash2 className="size-4" aria-hidden />
                 <span>
                   Delete
-                  {label.tradeCount > 0 && (
+                  {(label.tradeCount > 0 || label.playbookCount > 0) && (
                     <span className="block text-xs font-normal">In use; archive or merge it instead</span>
                   )}
                 </span>
@@ -749,8 +973,10 @@ function MergeDialog({
         <AlertDialogHeader>
           <AlertDialogTitle className="font-[Arial,Helvetica,sans-serif]">Merge “{label.name}”</AlertDialogTitle>
           <AlertDialogDescription className="leading-relaxed break-words">
-            Every trade with “{label.name}” moves to the {singular} you choose, and “{label.name}” is deleted. This
-            cannot be undone.
+            This moves {label.tradeCount} {label.tradeCount === 1 ? 'trade' : 'trades'} and updates the defaults
+            in {label.playbookCount} {label.playbookCount === 1 ? 'playbook' : 'playbooks'} to the {singular} you
+            choose. Saved trade checklists keep their original text. “{label.name}” is then deleted. This cannot
+            be undone.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <ChoiceField

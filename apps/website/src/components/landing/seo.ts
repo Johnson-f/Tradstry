@@ -19,8 +19,8 @@ const FEATURES = [
 ]
 
 const MCP_TOOLS = {
-  read: ['get_overview', 'review_period', 'analyze', 'find_trades', 'get_trade', 'open_positions', 'list_plans', 'size_position'],
-  write: ['journal_trade', 'save_plan', 'link_plan'],
+  read: ['get_overview', 'get_trades', 'get_playbooks', 'analyze', 'plan_trade'],
+  write: ['journal_trade', 'manage_playbook', 'save_plan'],
 }
 
 /** schema.org data for search engines and AI crawlers, built from the same copy as the page. */

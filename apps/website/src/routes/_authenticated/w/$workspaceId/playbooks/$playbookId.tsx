@@ -1,0 +1,288 @@
+import { createFileRoute, Link } from '@tanstack/react-router'
+import {
+  Archive,
+  ArchiveRestore,
+  ChartNoAxesColumn,
+  ChevronLeft,
+  ListChecks,
+  LogIn,
+  LogOut,
+  MousePointer2,
+  Pencil,
+  Table2,
+  Target,
+} from 'lucide-react'
+import { useState } from 'react'
+import { Guidance, PlaybookEditor } from '@/components/playbooks/playbook-editor'
+import { Pnl } from '@/components/trades/trade-bits'
+import { TradesTable } from '@/components/trades/trades-table'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card } from '@/components/ui/card'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { usePlaybook, usePlaybookStats, useWritePlaybook, type Playbook } from '@/lib/client/trades/playbooks'
+import { useTrades } from '@/lib/client/trades/trades'
+import { tradeErrorMessage } from '@/lib/client/trades/trades-model'
+
+export const Route = createFileRoute('/_authenticated/w/$workspaceId/playbooks/$playbookId')({ component: Detail })
+
+function Detail() {
+  const { workspaceId, playbookId } = Route.useParams()
+  const query = usePlaybook(playbookId)
+  const book = query.data
+  if (!book)
+    return query.isError ? (
+      <div role="alert">
+        Could not load this playbook.{' '}
+        <Button variant="outline" onClick={() => void query.refetch()}>
+          Retry
+        </Button>
+      </div>
+    ) : (
+      <p role="status">Loading playbook…</p>
+    )
+  return (
+    <div className="mx-auto w-full max-w-6xl space-y-5 pb-10 font-sans sm:px-3">
+      <Link
+        to="/w/$workspaceId/playbooks"
+        params={{ workspaceId }}
+        className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
+      >
+        <ChevronLeft className="size-4" />
+        Playbooks
+      </Link>
+      {query.isError && (
+        <div role="alert">
+          Showing an older version.{' '}
+          <Button variant="outline" onClick={() => void query.refetch()}>
+            Refresh
+          </Button>
+        </div>
+      )}
+      <Book key={book.id} book={book} workspaceId={workspaceId} />
+    </div>
+  )
+}
+
+function Book({ book, workspaceId }: { book: Playbook; workspaceId: string }) {
+  const [editing, setEditing] = useState(false)
+  const write = useWritePlaybook()
+  const close = () => setEditing(false)
+  if (editing) return <PlaybookEditor current={book} onClose={close} onSaved={close} />
+  return (
+    <>
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="min-w-0 text-2xl font-semibold tracking-tight [overflow-wrap:anywhere] sm:text-[28px]">
+          {book.name}
+          {book.archived && (
+            <Badge variant="secondary" className="ml-3 align-middle">
+              Archived
+            </Badge>
+          )}
+        </h1>
+        <div className="flex gap-2">
+          <Button
+            disabled={write.isPending}
+            variant="outline"
+            onClick={() => write.mutate({ book, archive: !book.archived })}
+          >
+            {book.archived ? <ArchiveRestore /> : <Archive />}
+            {book.archived ? 'Restore' : 'Archive'}
+          </Button>
+          <Button disabled={write.isPending} onClick={() => setEditing(true)}>
+            <Pencil />
+            Edit playbook
+          </Button>
+        </div>
+      </header>
+      {write.error && (
+        <p role="alert" className="text-destructive">
+          {tradeErrorMessage(write.error, 'Could not confirm this change. Refresh and try again.')}
+        </p>
+      )}
+      <Tabs defaultValue="overview" className="min-w-0 gap-6">
+        <TabsList aria-label="Playbook sections" className="w-full group-data-horizontal/tabs:h-9 sm:w-fit">
+          <TabsTrigger value="overview" className="max-sm:text-[13px] sm:px-3">
+            <ChartNoAxesColumn className="hidden sm:block" aria-hidden />
+            Overview
+          </TabsTrigger>
+          <TabsTrigger value="trades" className="max-sm:text-[13px] sm:px-3">
+            <Table2 className="hidden sm:block" aria-hidden />
+            Trades
+          </TabsTrigger>
+          <TabsTrigger value="rules" className="max-sm:text-[13px] sm:px-3">
+            <ListChecks className="hidden sm:block" aria-hidden />
+            Rules &amp; Notes
+          </TabsTrigger>
+        </TabsList>
+        <TabsContent value="overview">
+          <Overview workspaceId={workspaceId} id={book.id} />
+        </TabsContent>
+        <TabsContent value="trades">
+          <LinkedTrades workspaceId={workspaceId} id={book.id} />
+        </TabsContent>
+        <TabsContent value="rules" className="min-w-0">
+          <RulesAndNotes book={book} />
+        </TabsContent>
+      </Tabs>
+    </>
+  )
+}
+
+function RulesAndNotes({ book }: { book: Playbook }) {
+  return (
+    <div className="space-y-6">
+      <dl className="grid gap-5 md:grid-cols-2">
+        {(
+          [
+            ['Edges', Target, book.edges],
+            ['Entry tactics', MousePointer2, book.entryTactics],
+          ] as const
+        ).map(([title, Icon, labels]) => (
+          <div key={title} className="min-w-0 space-y-2.5">
+            <dt className="flex items-center gap-2 font-medium text-muted-foreground">
+              <Icon className="size-4" aria-hidden />
+              {title}
+            </dt>
+            <dd className="flex flex-wrap gap-1.5">
+              {labels.map((label) => (
+                <Badge
+                  key={label.id}
+                  variant="secondary"
+                  className="h-auto max-w-full rounded-md px-2.5 py-1 text-[13px] whitespace-normal [overflow-wrap:anywhere]"
+                >
+                  {label.color && (
+                    <span
+                      aria-hidden
+                      className="size-2 shrink-0 rounded-full"
+                      style={{ backgroundColor: label.color }}
+                    />
+                  )}
+                  {label.name}
+                  {label.archived && ' · Archived'}
+                </Badge>
+              ))}
+              {!labels.length && <span className="text-muted-foreground">None selected</span>}
+            </dd>
+          </div>
+        ))}
+      </dl>
+      <div className="grid gap-5 md:grid-cols-2">
+        {(
+          [
+            ['Entry rules', LogIn, book.entryRules],
+            ['Exit rules', LogOut, book.exitRules],
+          ] as const
+        ).map(([title, Icon, rules]) => (
+          <Card key={title} className="min-w-0 gap-0 py-0 shadow-none">
+            <h2 className="flex items-center gap-2 border-b border-border/70 bg-muted/35 px-5 py-3.5 text-[15px] font-semibold">
+              <Icon className="size-4 text-muted-foreground" aria-hidden />
+              {title}
+              <span className="ml-auto text-sm font-normal text-muted-foreground tabular-nums">{rules.length}</span>
+            </h2>
+            {rules.length ? (
+              <ol className="divide-y divide-border/60 px-5" role="list">
+                {rules.map((rule, index) => (
+                  <li key={rule.id} className="flex items-start gap-3 py-4 leading-6">
+                    <span
+                      aria-hidden
+                      className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-muted text-xs font-medium text-muted-foreground tabular-nums"
+                    >
+                      {index + 1}
+                    </span>
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{rule.text}</span>
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <p className="px-5 py-4 text-muted-foreground">No {title.toLowerCase()} yet.</p>
+            )}
+          </Card>
+        ))}
+      </div>
+      <Guidance book={book} />
+    </div>
+  )
+}
+
+function LinkedTrades({ workspaceId, id }: { workspaceId: string; id: string }) {
+  const query = useTrades(workspaceId, { playbookId: id }, 'OPENED_DESC')
+  if (query.isError)
+    return (
+      <div role="alert">
+        Could not load trades.{' '}
+        <Button variant="outline" onClick={() => void query.refetch()}>
+          Retry
+        </Button>
+      </div>
+    )
+  if (!query.data) return <p role="status">Loading trades…</p>
+  return (
+    <div className="space-y-4">
+      <h2 className="text-lg font-medium">Linked trades · {query.data.total}</h2>
+      {query.data.total ? (
+        <TradesTable workspaceId={workspaceId} trades={query.data.items} />
+      ) : (
+        <p className="text-sm text-muted-foreground">Apply this playbook from Trade Detail in Journal.</p>
+      )}
+    </div>
+  )
+}
+
+function Overview({ workspaceId, id }: { workspaceId: string; id: string }) {
+  const report = usePlaybookStats(workspaceId)
+  if (report.isError)
+    return (
+      <div role="alert">
+        Could not load results.{' '}
+        <Button variant="outline" onClick={() => void report.refetch()}>
+          Retry
+        </Button>
+      </div>
+    )
+  if (!report.data) return <p role="status">Loading results…</p>
+  const row = report.data.find((r) => r.playbookId === id)
+  return (
+    <div className="space-y-6">
+      <p className="text-sm text-muted-foreground">All time in this workspace · All playbook versions</p>
+      <dl className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        {[
+          ['Closed trades in results', row?.closed ?? 0],
+          ['Win rate', row?.winRate == null ? '—' : Math.round(Number(row.winRate) * 100) + '%'],
+          ['Net P&L', <Pnl key="net" value={row?.net ?? '0'} />],
+        ].map(([label, value]) => (
+          <div key={String(label)} className="rounded-xl border p-4">
+            <dt className="text-sm text-muted-foreground">{label}</dt>
+            <dd className="mt-2 text-2xl font-semibold tracking-tight tabular-nums">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <section>
+        <h2 className="mb-1 text-lg font-semibold">Rule adherence</h2>
+        <p className="mb-4 text-sm text-muted-foreground">
+          Only completed sections count. Rules marked not applicable are excluded.
+        </p>
+        {(['entry', 'exit', 'overall'] as const).map((key) => {
+          const score = row?.[key]
+          const total = score ? score.followed + score.broken : 0
+          const pct = total && score ? Math.round((100 * score.followed) / total) : 0
+          const count = row?.[`${key}Trades`] ?? 0
+          return (
+            <div key={key} className="flex items-center gap-4 border-t py-4 text-sm tabular-nums">
+              <span className="w-16 capitalize">{key}</span>
+              <div aria-hidden className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
+                <div className="h-full rounded-full bg-foreground" style={{ width: pct + '%' }} />
+              </div>
+              <span className="text-muted-foreground">
+                {count} {count === 1 ? 'trade' : 'trades'}
+              </span>
+              <span className="min-w-24 text-right font-medium">
+                {total ? `${score?.followed}/${total} · ${pct}%` : '—'}
+              </span>
+            </div>
+          )
+        })}
+      </section>
+    </div>
+  )
+}

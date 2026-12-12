@@ -113,6 +113,11 @@ export function TradesTable({
                   </div>
                 </TableCell>
                 <TableCell>
+                  {trade.annotation?.playbook && (
+                    <p className="max-w-64 truncate text-[13px] font-medium" title={trade.annotation.playbook.name}>
+                      {trade.annotation.playbook.name}
+                    </p>
+                  )}
                   {labels.length > 0 ? (
                     <div className="flex w-fit max-w-80 items-center gap-1.5">
                       {labels.slice(0, 2).map((label) => (

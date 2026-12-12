@@ -13,12 +13,23 @@ import {
 import { PERIODS, type Period, isPeriod } from '@/lib/client/home/home-model'
 import { useDefaultPeriod } from '@/lib/client/settings'
 
-/** The time window for the dashboard or analytics, kept in the URL. */
-export function PeriodMenu({ workspaceId, section }: { workspaceId: string; section: 'home' | 'analytics' }) {
+/** The dashboard keeps its time window in the URL. */
+export function PeriodMenu({ workspaceId }: { workspaceId: string }) {
   const search: { period?: unknown } = useSearch({ strict: false })
   const defaultPeriod = useDefaultPeriod()
   const period = isPeriod(search.period) ? search.period : defaultPeriod
   const navigate = useNavigate()
+  return (
+    <PeriodPicker
+      period={period}
+      onChange={(next) =>
+        void navigate({ to: '/w/$workspaceId', params: { workspaceId }, search: { period: next }, replace: true })
+      }
+    />
+  )
+}
+
+export function PeriodPicker({ period, onChange }: { period: Period; onChange: (period: Period) => void }) {
   const current = PERIODS.find((option) => option.value === period) ?? PERIODS[2]
 
   return (
@@ -42,24 +53,14 @@ export function PeriodMenu({ workspaceId, section }: { workspaceId: string; sect
         <DropdownMenuRadioGroup
           value={period}
           onValueChange={(next: unknown) => {
-            if (!isPeriod(next)) return
-            const chosen: Period = next
-            if (section === 'home') {
-              void navigate({ to: '/w/$workspaceId', params: { workspaceId }, search: { period: chosen }, replace: true })
-            } else {
-              void navigate({
-                to: '/w/$workspaceId/analytics',
-                params: { workspaceId },
-                search: (previous) => ({ ...previous, period: chosen }),
-                replace: true,
-              })
-            }
+            if (isPeriod(next)) onChange(next)
           }}
         >
           {PERIODS.map((option) => (
             <Fragment key={option.value}>
               {option.value === 'all' && <DropdownMenuSeparator className="mx-2 my-1" />}
               <DropdownMenuRadioItem
+                closeOnClick
                 value={option.value}
                 label={option.label}
                 showIndicator={false}
