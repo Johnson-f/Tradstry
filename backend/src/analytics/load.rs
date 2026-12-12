@@ -1,5 +1,6 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -7,7 +8,69 @@ use super::{
     compute_with,
     model::{Outcome, StatTrade, Stats},
 };
-use crate::trades::read::{TRADE_COLUMNS, TradeRow};
+use crate::trades::{
+    measure::money,
+    read::{TRADE_COLUMNS, TradeRow},
+};
+
+pub(super) const ELIGIBLE: &str = "t.status = 'closed' AND t.parent_id IS NULL AND NOT t.non_economic AND t.net IS NOT NULL AND t.closed_at IS NOT NULL";
+
+#[derive(async_graphql::SimpleObject, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TradingVolume {
+    pub bought: Decimal,
+    pub sold: Decimal,
+    pub total: Decimal,
+    pub capital_deployed: Decimal,
+}
+
+/// Count execution portions, including those on open trades. A flip splits one order
+/// between two trades, and strategy parents carry no fills of their own.
+pub async fn trading_volume(
+    pool: &PgPool,
+    user_id: Uuid,
+    workspace_id: Uuid,
+) -> Result<TradingVolume> {
+    volume_in(pool, user_id, Some(workspace_id), None, None).await
+}
+
+pub(crate) async fn volume_in(
+    pool: &PgPool,
+    user_id: Uuid,
+    workspace_id: Option<Uuid>,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+) -> Result<TradingVolume> {
+    let (bought, sold, entries): (Decimal, Decimal, Decimal) = sqlx::query_as(
+        "WITH executions AS (
+            SELECT f.quantity * f.price * (t.instrument->>'multiplier')::numeric AS dollars,
+                   f.role IN ('open', 'add', 'flip_open') AS opening,
+                   t.direction
+            FROM trades t JOIN trade_fills f ON f.user_id = t.user_id AND f.trade_id = t.id
+            WHERE t.user_id = $1 AND ($2::uuid IS NULL OR t.workspace_id = $2) AND t.kind = 'single'
+              AND ($3::timestamptz IS NULL OR f.executed_at >= $3)
+              AND ($4::timestamptz IS NULL OR f.executed_at < $4)
+              AND f.role IN ('open', 'add', 'flip_open', 'reduce', 'close', 'flip_close', 'orphan')
+              AND NOT f.derived AND f.fill_key NOT LIKE 'opening:%'
+        )
+        SELECT COALESCE(sum(dollars) FILTER (WHERE (direction = 'long') = opening), 0),
+               COALESCE(sum(dollars) FILTER (WHERE (direction = 'short') = opening), 0),
+               COALESCE(sum(dollars) FILTER (WHERE opening), 0)
+        FROM executions",
+    )
+    .bind(user_id)
+    .bind(workspace_id)
+    .bind(from)
+    .bind(to)
+    .fetch_one(pool)
+    .await?;
+    Ok(TradingVolume {
+        bought: money(bought),
+        sold: money(sold),
+        total: money(bought + sold),
+        capital_deployed: money(entries),
+    })
+}
 
 /// Statistics over closed, economic, top-level trades closed in the window,
 /// in one workspace or all of the user's.
@@ -20,7 +83,7 @@ pub async fn stats(
 ) -> Result<Stats> {
     let rows = sqlx::query_as::<_, TradeRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {TRADE_COLUMNS} WHERE t.user_id = $1 AND ($2::uuid IS NULL OR t.workspace_id = $2)
-           AND t.status = 'closed' AND t.parent_id IS NULL AND NOT t.non_economic AND t.net IS NOT NULL
+           AND {ELIGIBLE}
            AND ($3::timestamptz IS NULL OR t.closed_at >= $3) AND ($4::timestamptz IS NULL OR t.closed_at < $4)"
     )))
     .bind(user_id)

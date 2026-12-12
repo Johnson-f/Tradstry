@@ -12,7 +12,9 @@ use crate::db::new_id;
 
 type Result<T> = std::result::Result<T, TradeError>;
 
-#[derive(Enum, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Enum, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 #[graphql(name = "JournalLabelKind")]
 pub enum LabelKind {
@@ -58,7 +60,9 @@ pub struct Label {
     pub color: Option<String>,
     pub position: i32,
     pub archived_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
     pub trade_count: i64,
+    pub playbook_count: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -70,8 +74,9 @@ pub struct LabelInput {
 }
 
 const LABEL_SELECT: &str =
-    "SELECT l.id, l.kind, l.name, l.description, l.color, l.position, l.archived_at,
-    (SELECT count(*) FROM trade_annotation_labels x WHERE x.label_id = l.id) AS trade_count
+    "SELECT l.id, l.kind, l.name, l.description, l.color, l.position, l.archived_at, l.updated_at,
+    (SELECT count(*) FROM trade_annotation_labels x WHERE x.label_id = l.id) AS trade_count,
+    (SELECT count(*) FROM playbook_labels x WHERE x.label_id = l.id) AS playbook_count
     FROM journal_labels l";
 
 fn invalid<T>(code: &'static str, message: impl Into<String>) -> Result<T> {
@@ -108,7 +113,7 @@ fn clean(input: &LabelInput) -> Result<(String, String, Option<String>)> {
 }
 
 /// The active label of `kind` with this name, ignoring case.
-async fn active_named(
+pub(crate) async fn active_named(
     conn: &mut PgConnection,
     user_id: Uuid,
     kind: LabelKind,
@@ -136,7 +141,7 @@ pub async fn list(
     Ok(sqlx::query_as::<_, Label>(sqlx::AssertSqlSafe(format!(
         "{LABEL_SELECT} WHERE l.user_id = $1 AND ($2::text IS NULL OR l.kind = $2)
            AND ($3 OR l.archived_at IS NULL)
-         ORDER BY l.kind, l.archived_at NULLS FIRST, l.position, lower(l.name)"
+         ORDER BY l.kind, l.archived_at NULLS FIRST, l.position, lower(l.name), l.id"
     )))
     .bind(user_id)
     .bind(kind.map(LabelKind::as_str))
@@ -145,13 +150,25 @@ pub async fn list(
     .await?)
 }
 
+pub(crate) async fn lock(conn: &mut PgConnection, user_id: Uuid) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('labels:' || $1::text, 0))")
+        .bind(user_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 pub async fn get(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Label> {
+    load(&mut *pool.acquire().await?, user_id, id).await
+}
+
+pub(crate) async fn load(conn: &mut PgConnection, user_id: Uuid, id: Uuid) -> Result<Label> {
     sqlx::query_as::<_, Label>(sqlx::AssertSqlSafe(format!(
         "{LABEL_SELECT} WHERE l.user_id = $1 AND l.id = $2"
     )))
     .bind(user_id)
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?
     .ok_or(TradeError::NotFound)
 }
@@ -162,13 +179,21 @@ pub async fn create(
     kind: LabelKind,
     input: &LabelInput,
 ) -> Result<Label> {
-    let (name, description, color) = clean(input)?;
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('labels:' || $1::text, 0))")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-    if let Some(existing) = active_named(&mut tx, user_id, kind, &name, None).await? {
+    let saved = create_in(&mut tx, user_id, kind, input).await?;
+    tx.commit().await?;
+    Ok(saved)
+}
+
+pub(crate) async fn create_in(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    kind: LabelKind,
+    input: &LabelInput,
+) -> Result<Label> {
+    let (name, description, color) = clean(input)?;
+    lock(&mut *conn, user_id).await?;
+    if let Some(existing) = active_named(&mut *conn, user_id, kind, &name, None).await? {
         return Err(TradeError::LabelExists(existing));
     }
     let position: i32 = match input.position {
@@ -178,7 +203,7 @@ pub async fn create(
         )
         .bind(user_id)
         .bind(kind.as_str())
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?,
     };
     let id = new_id();
@@ -192,23 +217,31 @@ pub async fn create(
     .bind(&description)
     .bind(&color)
     .bind(position)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
-    tx.commit().await?;
-    get(pool, user_id, id).await
+    load(conn, user_id, id).await
 }
 
 pub async fn update(pool: &PgPool, user_id: Uuid, id: Uuid, input: &LabelInput) -> Result<Label> {
-    let label = get(pool, user_id, id).await?;
+    let mut tx = pool.begin().await?;
+    let saved = update_in(&mut tx, user_id, id, input).await?;
+    tx.commit().await?;
+    Ok(saved)
+}
+
+pub(crate) async fn update_in(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    id: Uuid,
+    input: &LabelInput,
+) -> Result<Label> {
+    lock(&mut *conn, user_id).await?;
+    let label = load(&mut *conn, user_id, id).await?;
     let kind = LabelKind::parse(&label.kind).ok_or(TradeError::NotFound)?;
     let (name, description, color) = clean(input)?;
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('labels:' || $1::text, 0))")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+
     if label.archived_at.is_none()
-        && let Some(existing) = active_named(&mut tx, user_id, kind, &name, Some(id)).await?
+        && let Some(existing) = active_named(&mut *conn, user_id, kind, &name, Some(id)).await?
     {
         return Err(TradeError::LabelExists(existing));
     }
@@ -222,23 +255,32 @@ pub async fn update(pool: &PgPool, user_id: Uuid, id: Uuid, input: &LabelInput) 
     .bind(&description)
     .bind(&color)
     .bind(input.position)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
-    tx.commit().await?;
-    get(pool, user_id, id).await
+    load(conn, user_id, id).await
 }
 
 pub async fn set_archived(pool: &PgPool, user_id: Uuid, id: Uuid, archived: bool) -> Result<Label> {
-    let label = get(pool, user_id, id).await?;
-    let kind = LabelKind::parse(&label.kind).ok_or(TradeError::NotFound)?;
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('labels:' || $1::text, 0))")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+    let saved = set_archived_in(&mut tx, user_id, id, archived).await?;
+    tx.commit().await?;
+    Ok(saved)
+}
+
+pub(crate) async fn set_archived_in(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    id: Uuid,
+    archived: bool,
+) -> Result<Label> {
+    lock(&mut *conn, user_id).await?;
+    let label = load(&mut *conn, user_id, id).await?;
+    let kind = LabelKind::parse(&label.kind).ok_or(TradeError::NotFound)?;
+
     if !archived
         && label.archived_at.is_some()
-        && let Some(existing) = active_named(&mut tx, user_id, kind, &label.name, Some(id)).await?
+        && let Some(existing) =
+            active_named(&mut *conn, user_id, kind, &label.name, Some(id)).await?
     {
         return Err(TradeError::LabelExists(existing));
     }
@@ -249,10 +291,9 @@ pub async fn set_archived(pool: &PgPool, user_id: Uuid, id: Uuid, archived: bool
     .bind(id)
     .bind(user_id)
     .bind(archived)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
-    tx.commit().await?;
-    get(pool, user_id, id).await
+    load(conn, user_id, id).await
 }
 
 /// Moves every use of `from` onto `into`, then deletes `from`.
@@ -260,9 +301,11 @@ pub async fn merge(pool: &PgPool, user_id: Uuid, from: Uuid, into: Uuid) -> Resu
     if from == into {
         return invalid("INVALID_LABEL", "Choose two different labels to merge");
     }
+    let mut tx = pool.begin().await?;
+    lock(&mut tx, user_id).await?;
     let (source, target) = (
-        get(pool, user_id, from).await?,
-        get(pool, user_id, into).await?,
+        load(&mut tx, user_id, from).await?,
+        load(&mut tx, user_id, into).await?,
     );
     if source.kind != target.kind {
         return invalid(
@@ -270,7 +313,27 @@ pub async fn merge(pool: &PgPool, user_id: Uuid, from: Uuid, into: Uuid) -> Resu
             "Only labels of the same kind can be merged",
         );
     }
-    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE trade_annotations SET record_version=record_version+1, updated_at=now()
+        WHERE id IN (SELECT annotation_id FROM trade_annotation_labels WHERE label_id=$1)",
+    )
+    .bind(from)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE playbooks SET record_version=record_version+1, updated_at=now()
+        WHERE id IN (SELECT playbook_id FROM playbook_labels WHERE label_id=$1)",
+    )
+    .bind(from)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO playbook_labels(user_id,playbook_id,label_id,kind)
+        SELECT user_id,playbook_id,$2,kind FROM playbook_labels WHERE label_id=$1 ON CONFLICT DO NOTHING")
+        .bind(from).bind(into).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM playbook_labels WHERE label_id=$1")
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "INSERT INTO trade_annotation_labels (annotation_id, label_id, kind)
          SELECT annotation_id, $2, kind FROM trade_annotation_labels WHERE label_id = $1
@@ -294,7 +357,15 @@ pub async fn merge(pool: &PgPool, user_id: Uuid, from: Uuid, into: Uuid) -> Resu
 }
 
 pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<()> {
-    let label = get(pool, user_id, id).await?;
+    let mut tx = pool.begin().await?;
+    lock(&mut tx, user_id).await?;
+    let label = load(&mut tx, user_id, id).await?;
+    if label.playbook_count > 0 {
+        return invalid(
+            "LABEL_IN_USE",
+            "This label is used by a playbook. Archive or merge it instead.",
+        );
+    }
     if label.trade_count > 0 {
         return invalid(
             "LABEL_IN_USE",
@@ -304,7 +375,7 @@ pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<()> {
     sqlx::query("DELETE FROM journal_labels WHERE id = $1 AND user_id = $2")
         .bind(id)
         .bind(user_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|error| match error {
             sqlx::Error::Database(db) if db.is_foreign_key_violation() => TradeError::Invalid(
@@ -313,6 +384,7 @@ pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<()> {
             ),
             other => other.into(),
         })?;
+    tx.commit().await?;
     Ok(())
 }
 

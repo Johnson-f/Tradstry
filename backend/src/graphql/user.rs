@@ -16,6 +16,19 @@ use crate::{
 pub struct RequestUser(OnceCell<User>);
 
 pub async fn current_user(ctx: &Context<'_>) -> Result<User> {
+    let claims = ctx.data::<AuthClaims>()?;
+    if claims.kind == TokenKind::ConnectedApp
+        && !claims.scopes().any(|scope| scope == crate::mcp::READ_SCOPE)
+    {
+        return Err(super::errors::coded(
+            "Reading your journal requires tradstry:read permission",
+            "INSUFFICIENT_SCOPE",
+        ));
+    }
+    current_identity(ctx).await
+}
+
+pub(super) async fn current_identity(ctx: &Context<'_>) -> Result<User> {
     let load = || async {
         let claims = ctx.data::<AuthClaims>()?;
         let pool = ctx.data::<PgPool>()?;

@@ -1,301 +1,492 @@
-//! `journal_trade`: add to a trade's journal entry. Notes are appended and
-//! labels added, so nothing the trader wrote is lost.
-
+use super::{
+    TradstryMcp,
+    common::{caller, writes},
+};
+use crate::{
+    mcp::operations::{self, Change, Tx, id, invalid},
+    trades::service::TradeError,
+};
 use axum::http::request::Parts;
-use chrono::Utc;
-use chrono_tz::America::New_York;
 use rmcp::{
     ErrorData,
     handler::server::{tool::Extension, wrapper::Parameters},
     model::CallToolResult,
     tool, tool_router,
 };
-use rust_decimal::{Decimal, prelude::FromPrimitive};
 use schemars::JsonSchema;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    TradstryMcp,
-    common::{caller, internal, respond, tool_error, trade_brief, writes},
-    plan_args::trade_error,
+    common::{revision, trade_brief},
+    get_playbooks::review_json,
 };
 use crate::trades::{
     behavior::MarketRegime,
     labels::{self, LabelInput, LabelKind, LabelRef},
     notes::{self, NoteDocument},
+    playbooks::{self, PlaybookAction, PlaybookChange, PlaybookReview, RuleAnswer, RuleState},
     read::{self, TradeRow},
-    service::{self, AnnotationInput, TradeError},
+    rebuild,
+    service::{self, AnnotationInput},
 };
+use async_graphql::ID;
+use rust_decimal::{Decimal, prelude::FromPrimitive};
+use std::collections::{BTreeMap, HashSet};
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum Market {
-    Trending,
-    Choppy,
-    Ranging,
-    Volatile,
+enum State {
+    Followed,
+    Broken,
+    NotApplicable,
+    Clear,
+}
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    rule_id: String,
+    state: State,
 }
 
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-pub struct JournalTradeArgs {
-    /// The trade's id, from `find_trades`, `review_period` or `get_trade`.
-    pub trade_id: String,
-    /// Text to add at the end of the trade's note, dated. Existing text is kept.
-    pub note: Option<String>,
-    /// Edges to add, by name. New names become new labels.
-    #[serde(default)]
-    pub edges: Vec<String>,
-    /// Entry tactics to add, by name.
-    #[serde(default)]
-    pub entry_tactics: Vec<String>,
-    /// Tags to add, by name.
-    #[serde(default)]
-    pub tags: Vec<String>,
-    /// Mistakes to add, by name.
-    #[serde(default)]
-    pub mistakes: Vec<String>,
-    /// Conviction before entry, 1 to 5.
-    pub conviction: Option<i16>,
-    pub market: Option<Market>,
-    pub planned_pre_market: Option<bool>,
-    pub revenge_trade: Option<bool>,
-    pub broke_thirty_minute_rule: Option<bool>,
-    /// How closely the trader followed their rules, 1 to 5.
-    pub rule_adherence: Option<i16>,
-    /// The stop price planned at entry.
-    pub initial_stop: Option<f64>,
-    /// Dollars at risk; takes the place of the stop for R.
-    pub planned_risk: Option<f64>,
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Assignment {
+    /// Use the active default label IDs and version from get_playbooks detail.
+    Apply {
+        playbook_id: String,
+        version: i32,
+        edge_ids: Vec<String>,
+        entry_tactic_ids: Vec<String>,
+    },
+    Detach {
+        playbook_id: String,
+    },
 }
 
-fn ids(labels: &[LabelRef]) -> Vec<Uuid> {
-    labels
-        .iter()
-        .filter_map(|label| Uuid::parse_str(&label.id).ok())
-        .collect()
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Patch {
+    trade_id: String,
+    revision: String,
+    note: Option<String>,
+    market: Option<MarketRegime>,
+    initial_stop: Option<f64>,
+    planned_risk: Option<f64>,
+    /// Existing active names or IDs, resolved within kind. Use IDs for ambiguous names.
+    tags: Option<Vec<String>>,
+    mistakes: Option<Vec<String>>,
+    /// Only when the trader explicitly requests creation.
+    create_tags: Option<Vec<String>>,
+    create_mistakes: Option<Vec<String>>,
+    playbook: Option<Assignment>,
+    answers: Option<Vec<Answer>>,
+    /// True only when explicitly asked to save an incomplete checklist.
+    #[serde(default)]
+    save_partial: bool,
 }
 
-fn add(ids: &mut Vec<Uuid>, more: Vec<Uuid>) {
-    for id in more {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
+pub(super) async fn current(
+    tx: &mut Tx<'_>,
+    user: Uuid,
+    key: &str,
+    expected: &str,
+) -> operations::Result<TradeRow> {
+    rebuild::lock(tx, user).await?;
+    labels::lock(tx, user).await?;
+    let row = sqlx::query_as::<_, TradeRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {} WHERE t.user_id=$1 AND t.id=$2 AND t.parent_id IS NULL",
+        read::TRADE_COLUMNS
+    )))
+    .bind(user)
+    .bind(key)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(TradeError::NotFound)?;
+    if revision(&row) != expected || row.anchor_key.is_none() {
+        return Err(TradeError::Conflict);
+    }
+    Ok(row)
+}
+
+pub(super) fn draft(row: &TradeRow) -> AnnotationInput {
+    let ids = |labels: &[LabelRef]| {
+        labels
+            .iter()
+            .map(|l| l.id.0.parse::<Uuid>().expect("database label UUID"))
+            .collect()
+    };
+    AnnotationInput {
+        playbook_change: None,
+        notes: row
+            .notes
+            .as_ref()
+            .map_or_else(NoteDocument::default, |n| NoteDocument(n.0.clone())),
+        edge_ids: ids(&row.edges.0),
+        entry_tactic_ids: ids(&row.entry_tactics.0),
+        tag_ids: ids(&row.tags.0),
+        mistake_ids: ids(&row.mistakes.0),
+        initial_stop: row.initial_stop,
+        planned_risk: row.planned_risk,
+        behavior: row.behavior,
     }
 }
 
-impl TradstryMcp {
-    /// Label ids for these names, creating any the user doesn't have yet.
-    async fn label_ids(
-        &self,
-        user_id: Uuid,
-        kind: LabelKind,
-        names: &[String],
-    ) -> Result<Result<Vec<Uuid>, String>, ErrorData> {
-        let existing = labels::list(&self.pool, user_id, Some(kind), false)
-            .await
-            .map_err(internal)?;
-        let mut out = Vec::new();
-        for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
-            if let Some(label) = existing.iter().find(|l| l.name.eq_ignore_ascii_case(name)) {
-                out.push(label.id);
-                continue;
-            }
-            let input = LabelInput {
-                name: name.to_owned(),
-                ..LabelInput::default()
-            };
-            match labels::create(&self.pool, user_id, kind, &input).await {
-                Ok(label) => out.push(label.id),
-                Err(TradeError::LabelExists(id)) => out.push(id),
-                Err(error) => return trade_error(error).map(Err),
-            }
-        }
-        Ok(Ok(out))
+pub(super) async fn persist(
+    tx: &mut Tx<'_>,
+    user: Uuid,
+    row: &TradeRow,
+    input: &AnnotationInput,
+    initial: Option<Vec<RuleAnswer>>,
+) -> operations::Result<(TradeRow, Option<PlaybookReview>)> {
+    let (_, review, removed) = service::save_entry_in(
+        tx,
+        user,
+        row.workspace_id,
+        &row.id,
+        row.annotation_version,
+        input,
+        initial,
+    )
+    .await?;
+    if !removed.is_empty() {
+        return Err(TradeError::Conflict);
     }
+    let saved = read::trade(&mut **tx, user, row.workspace_id, &row.id)
+        .await?
+        .ok_or(TradeError::Conflict)?;
+    Ok((saved, review))
+}
 
-    /// Applies `change` to the trade's journal entry and saves it, retrying
-    /// once if the website saved a newer version in between.
-    pub(super) async fn edit_entry(
-        &self,
-        user_id: Uuid,
-        trade_id: &str,
-        change: impl Fn(&TradeRow, &mut AnnotationInput),
-    ) -> Result<Result<TradeRow, String>, ErrorData> {
-        for _ in 0..2 {
-            let rows = read::trades_by_id(&self.pool, user_id, &[trade_id.to_owned()])
-                .await
-                .map_err(internal)?;
-            let Some(row) = rows.into_iter().next() else {
-                return Ok(Err(format!(
-                    "No trade with id \"{trade_id}\". Use find_trades to look it up."
-                )));
-            };
-            let mut input = AnnotationInput {
-                notes: row
-                    .notes
-                    .as_ref()
-                    .map_or_else(NoteDocument::default, |note| NoteDocument(note.0.clone())),
-                edge_ids: ids(&row.edges.0),
-                entry_tactic_ids: ids(&row.entry_tactics.0),
-                tag_ids: ids(&row.tags.0),
-                mistake_ids: ids(&row.mistakes.0),
-                initial_stop: row.initial_stop,
-                planned_risk: row.planned_risk,
-                behavior: row.behavior,
-            };
-            change(&row, &mut input);
-            let version = row
-                .annotation_id
-                .map(|_| row.annotation_version.unwrap_or(1));
-            match service::save_annotation(
-                &self.pool,
-                &self.note_images_dir,
-                user_id,
-                row.workspace_id,
-                &row.id,
-                version,
-                &input,
-            )
-            .await
-            {
-                Ok(_) => {
-                    let saved =
-                        read::trades_by_id(&self.pool, user_id, std::slice::from_ref(&row.id))
-                            .await
-                            .map_err(internal)?;
-                    return Ok(saved
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| "The trade disappeared.".to_owned()));
+async fn add_labels(
+    tx: &mut Tx<'_>,
+    user: Uuid,
+    kind: LabelKind,
+    names: &[String],
+    create: bool,
+    selected: &mut Vec<Uuid>,
+) -> operations::Result<()> {
+    if names.is_empty() || names.len() > 30 {
+        return invalid("Supply 1–30 names, or omit this field.");
+    }
+    for name in names {
+        let normalized = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        let matches = sqlx::query_as::<_, (Uuid, bool)>(
+            "SELECT id,archived_at IS NULL FROM journal_labels
+             WHERE user_id=$1 AND kind=$2 AND
+             (CASE WHEN $4::uuid IS NULL THEN lower(btrim(name))=lower($3) ELSE id=$4 END)",
+        )
+        .bind(user)
+        .bind(kind.as_str())
+        .bind(&normalized)
+        .bind(if create {
+            None
+        } else {
+            normalized.parse::<Uuid>().ok()
+        })
+        .fetch_all(&mut **tx)
+        .await?;
+        let key = match matches.as_slice() {
+            [(key, true)] => *key,
+            [] if create => {
+                labels::create_in(
+                    tx,
+                    user,
+                    kind,
+                    &LabelInput {
+                        name: name.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .id
+            }
+            _ => {
+                return Err(TradeError::Invalid(
+                    "missing_label",
+                    format!(
+                        "Check {} “{name}” with get_playbooks. Choose an active label or explicitly create a new name.",
+                        kind.as_str()
+                    ),
+                ));
+            }
+        };
+        if !selected.contains(&key) {
+            selected.push(key);
+        }
+    }
+    Ok(())
+}
+
+fn price(v: Option<f64>, old: Option<Decimal>) -> operations::Result<Option<Decimal>> {
+    match v {
+        None => Ok(old),
+        Some(n) => match Decimal::from_f64(n) {
+            Some(d) => Ok(Some(d.round_dp(6))),
+            None => invalid("Invalid amount."),
+        },
+    }
+}
+fn review_fields(row: &TradeRow, review: Option<&PlaybookReview>) -> Value {
+    json!({"initialStop":row.initial_stop,"plannedRisk":row.planned_risk,"market":row.behavior.market_regime,
+        "review":review.map(|r|review_json(r,0)),"tags":row.tags.iter().map(|l|&l.name).collect::<Vec<_>>(),"mistakes":row.mistakes.iter().map(|l|&l.name).collect::<Vec<_>>()})
+}
+
+async fn apply(tx: &mut Tx<'_>, user: Uuid, p: Patch) -> operations::Result<Change> {
+    let row = current(tx, user, &p.trade_id, &p.revision).await?;
+    let mut input = draft(&row);
+    let mut changed = Vec::new();
+    if p.note.is_none()
+        && p.market.is_none()
+        && p.initial_stop.is_none()
+        && p.planned_risk.is_none()
+        && p.tags.is_none()
+        && p.mistakes.is_none()
+        && p.create_mistakes.is_none()
+        && p.create_tags.is_none()
+        && p.playbook.is_none()
+        && p.answers.is_none()
+    {
+        return Err(TradeError::Invalid(
+            "missing_change",
+            "What would you like to record for this trade?".into(),
+        ));
+    }
+    if let Some(text) = &p.note {
+        if text.trim().is_empty() {
+            return invalid("Give note text to append.");
+        }
+        input.notes = NoteDocument(notes::append_text(&input.notes.0, text.trim()));
+        changed.push("note");
+    }
+    for (kind, existing, new, selected, key) in [
+        (
+            LabelKind::Tag,
+            p.tags,
+            p.create_tags,
+            &mut input.tag_ids,
+            "tags",
+        ),
+        (
+            LabelKind::Mistake,
+            p.mistakes,
+            p.create_mistakes,
+            &mut input.mistake_ids,
+            "mistakes",
+        ),
+    ] {
+        let count = selected.len();
+        if let Some(names) = existing {
+            add_labels(tx, user, kind, &names, false, selected).await?;
+        }
+        if let Some(names) = new {
+            add_labels(tx, user, kind, &names, true, selected).await?;
+        }
+        if selected.len() != count {
+            changed.push(key)
+        }
+    }
+    input.initial_stop = price(p.initial_stop, row.initial_stop)?;
+    input.planned_risk = price(p.planned_risk, row.planned_risk)?;
+    input.behavior.market_regime = p.market.or(row.behavior.market_regime);
+    let mut replace = false;
+    for (field, different, recorded) in [
+        (
+            "initialStop",
+            input.initial_stop != row.initial_stop,
+            row.initial_stop.is_some(),
+        ),
+        (
+            "plannedRisk",
+            input.planned_risk != row.planned_risk,
+            row.planned_risk.is_some(),
+        ),
+        (
+            "market",
+            input.behavior.market_regime != row.behavior.market_regime,
+            row.behavior.market_regime.is_some(),
+        ),
+    ] {
+        if different {
+            changed.push(field);
+            replace |= recorded;
+        }
+    }
+    let old = match (row.annotation_id, row.annotation_version, &row.playbook) {
+        (Some(key), Some(v), Some(_)) => Some(playbooks::review(tx, user, key, v).await?),
+        _ => None,
+    };
+    let mut applying = false;
+    if let Some(assignment) = p.playbook {
+        match assignment {
+            Assignment::Detach { playbook_id } => {
+                if p.answers.is_some() {
+                    return invalid("Cannot detach and answer together.");
                 }
-                Err(TradeError::Conflict) => continue,
-                Err(error) => return trade_error(error).map(Err),
+                input.playbook_change = Some(PlaybookChange {
+                    action: PlaybookAction::Clear,
+                    id: ID(playbook_id),
+                    version: None,
+                    answers: None,
+                    edge_ids: None,
+                    entry_tactic_ids: None,
+                });
+                replace = true;
+            }
+            Assignment::Apply {
+                playbook_id,
+                version,
+                edge_ids,
+                entry_tactic_ids,
+            } => {
+                let book_id = id(&playbook_id)?;
+                if old
+                    .as_ref()
+                    .is_some_and(|r| r.snapshot.id.0 == book_id.to_string())
+                {
+                    if old.as_ref().unwrap().snapshot.version != version {
+                        return Err(TradeError::Conflict);
+                    }
+                } else {
+                    applying = true;
+                    replace |= old.is_some();
+                    input.playbook_change = Some(PlaybookChange {
+                        action: PlaybookAction::Apply,
+                        id: ID(book_id.to_string()),
+                        version: Some(version),
+                        edge_ids: Some(edge_ids.into_iter().map(ID).collect()),
+                        entry_tactic_ids: Some(entry_tactic_ids.into_iter().map(ID).collect()),
+                        answers: None,
+                    });
+                }
             }
         }
-        Ok(Err(
-            "The entry kept changing on another device. Try again.".into()
-        ))
+        if input.playbook_change.is_some() {
+            changed.push("playbook");
+        }
     }
+    let mut initial = None;
+    let answering = p
+        .answers
+        .as_ref()
+        .is_some_and(|items| items.iter().any(|a| !matches!(a.state, State::Clear)));
+    if let Some(answers) = p.answers {
+        if answers.is_empty() || answers.len() > 100 {
+            return invalid("Give one answer per specified rule. Use clear to remove an answer.");
+        }
+        let mut merged = BTreeMap::new();
+        if !applying {
+            let r = old.as_ref().ok_or_else(|| {
+                TradeError::Invalid("missing_playbook", "Which playbook did you use?".into())
+            })?;
+            for a in &r.answers {
+                merged.insert(a.rule_id.0.clone(), a.state);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut modified = false;
+        for a in answers {
+            if !seen.insert(a.rule_id.clone()) {
+                return invalid("Answer each rule once.");
+            }
+            let before = merged.get(&a.rule_id).copied();
+            let state = match a.state {
+                State::Followed => Some(RuleState::Followed),
+                State::Broken => Some(RuleState::Broken),
+                State::NotApplicable => Some(RuleState::NotApplicable),
+                State::Clear => None,
+            };
+            if before != state {
+                modified = true;
+                replace |= before.is_some();
+            }
+            if let Some(s) = state {
+                merged.insert(a.rule_id, s);
+            } else if merged.remove(&a.rule_id).is_none() {
+                return invalid("Only recorded answers can be cleared.");
+            }
+        }
+        if modified {
+            changed.push("answers");
+            let answers = merged
+                .into_iter()
+                .map(|(key, state)| RuleAnswer {
+                    rule_id: ID(key),
+                    state,
+                })
+                .collect();
+            if applying {
+                initial = Some(answers)
+            } else {
+                let b = &old.as_ref().unwrap().snapshot;
+                input.playbook_change = Some(PlaybookChange {
+                    action: PlaybookAction::Answer,
+                    id: b.id.clone(),
+                    version: Some(b.version),
+                    answers: Some(answers),
+                    edge_ids: None,
+                    entry_tactic_ids: None,
+                });
+            }
+        }
+    }
+    if changed.is_empty() {
+        return Ok(Change::unchanged(
+            json!({"tradeId":row.id,"revision":p.revision}),
+        ));
+    }
+    let (saved, review) = persist(tx, user, &row, &input, initial).await?;
+    if answering
+        && !p.save_partial
+        && let Some(r) = &review
+        && r.overall.pending > 0
+    {
+        let pending = review_json(r, 0);
+        return Err(TradeError::Invalid(
+            "missing_answers",
+            format!(
+                "Ask about the remaining rules or get permission to save just this subset. Remaining rules {}",
+                pending["pending"]
+            ),
+        ));
+    }
+    let mut result = Change::saved(
+        json!({"tradeId":row.id,"annotationId":saved.annotation_id,"version":saved.annotation_version,"revision":revision(&saved)}),
+        json!({"trade":trade_brief(&saved),"changed":changed,"review":review.as_ref().map(|r|review_json(r,0))}),
+    );
+    if replace {
+        result.preview = Some(
+            json!({"tradeId":row.id,"revision":p.revision,"changed":changed,"appendNote":p.note,"before":review_fields(&row,old.as_ref()),"after":review_fields(&saved,review.as_ref()),"discardsChecklist":changed.contains(&"playbook")}),
+        );
+    }
+    Ok(result)
 }
 
 #[tool_router(router = journal_trade_router, vis = "pub(super)")]
 impl TradstryMcp {
-    /// Add to a trade's journal entry: append a note, add edges, entry
-    /// tactics, tags and mistakes by name (new names are created), and record
-    /// behavior answers, the initial stop or planned risk. Fields left out
-    /// stay as they are; existing note text and labels are never removed.
-    #[tool(
-        name = "journal_trade",
-        meta = writes(),
-        annotations(
-            title = "Journal a trade",
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
-    )]
+    /// Patch a specific journal entry using its current revision. Only save trader-provided facts. Ask about missing rules or ambiguous choices. Apply one strategy and answer its rules together. Add tags or mistakes only.
+    /// Use operation_id from a fresh read. Retry unchanged with the same ID. For confirmation_required, show the preview and wait for approval before supplying confirmation_token.
+    #[tool(name = "journal_trade", meta = writes(),annotations(title = "journal trade",read_only_hint=false,destructive_hint=true,idempotent_hint=true,open_world_hint=false))]
     async fn journal_trade(
         &self,
-        Parameters(args): Parameters<JournalTradeArgs>,
+        Parameters(args): Parameters<operations::Request<Patch>>,
         Extension(parts): Extension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
         let caller = caller(&parts)?;
         if let Some(refused) = self.require_write(caller) {
             return Ok(refused);
         }
-        let note = args
-            .note
-            .as_deref()
-            .map(str::trim)
-            .filter(|n| !n.is_empty());
-        let nothing = note.is_none()
-            && [&args.edges, &args.entry_tactics, &args.tags, &args.mistakes]
-                .iter()
-                .all(|names| names.is_empty())
-            && args.conviction.is_none()
-            && args.market.is_none()
-            && args.planned_pre_market.is_none()
-            && args.revenge_trade.is_none()
-            && args.broke_thirty_minute_rule.is_none()
-            && args.rule_adherence.is_none()
-            && args.initial_stop.is_none()
-            && args.planned_risk.is_none();
-        if nothing {
-            return Ok(tool_error(
-                "Nothing to add. Give a note, labels, behavior answers, a stop or a planned risk.",
-            ));
-        }
-        if [args.conviction, args.rule_adherence]
-            .into_iter()
-            .flatten()
-            .any(|score| !(1..=5).contains(&score))
-        {
-            return Ok(tool_error("Conviction and rule adherence run from 1 to 5."));
-        }
-        let mut label_ids = Vec::new();
-        for (kind, names) in [
-            (LabelKind::Edge, &args.edges),
-            (LabelKind::EntryTactic, &args.entry_tactics),
-            (LabelKind::Tag, &args.tags),
-            (LabelKind::Mistake, &args.mistakes),
-        ] {
-            match self.label_ids(caller.user_id, kind, names).await? {
-                Ok(ids) => label_ids.push(ids),
-                Err(message) => return Ok(tool_error(message)),
-            }
-        }
-        let decimal = |value: Option<f64>| value.and_then(Decimal::from_f64).map(|d| d.round_dp(6));
-        let stop = decimal(args.initial_stop);
-        let risk = decimal(args.planned_risk);
-        let dated = note.map(|text| {
-            format!(
-                "{} — {text}",
-                Utc::now().with_timezone(&New_York).format("%b %-d, %Y")
-            )
-        });
-        let edited = self
-            .edit_entry(caller.user_id, args.trade_id.trim(), |_, input| {
-                if let Some(text) = &dated {
-                    input.notes = NoteDocument(notes::append_text(&input.notes.0, text));
-                }
-                add(&mut input.edge_ids, label_ids[0].clone());
-                add(&mut input.entry_tactic_ids, label_ids[1].clone());
-                add(&mut input.tag_ids, label_ids[2].clone());
-                add(&mut input.mistake_ids, label_ids[3].clone());
-                let behavior = &mut input.behavior;
-                behavior.conviction = args.conviction.or(behavior.conviction);
-                behavior.market_regime = args
-                    .market
-                    .map(|market| match market {
-                        Market::Trending => MarketRegime::Trending,
-                        Market::Choppy => MarketRegime::Choppy,
-                        Market::Ranging => MarketRegime::Ranging,
-                        Market::Volatile => MarketRegime::Volatile,
-                    })
-                    .or(behavior.market_regime);
-                behavior.planned_pre_market =
-                    args.planned_pre_market.or(behavior.planned_pre_market);
-                behavior.revenge_trade = args.revenge_trade.or(behavior.revenge_trade);
-                behavior.broke_thirty_minute_rule = args
-                    .broke_thirty_minute_rule
-                    .or(behavior.broke_thirty_minute_rule);
-                behavior.rule_adherence = args.rule_adherence.or(behavior.rule_adherence);
-                input.initial_stop = stop.or(input.initial_stop);
-                input.planned_risk = risk.or(input.planned_risk);
-            })
-            .await?;
-        match edited {
-            Ok(row) => Ok(respond(
-                format!(
-                    "Saved to the {} journal entry. It shows in the app right away.",
-                    row.symbol
-                ),
-                json!({ "trade": trade_brief(&row), "note": row.notes.as_ref().map(|n| notes::plain_text(&n.0)) }),
-            )),
-            Err(message) => Ok(tool_error(message)),
-        }
+        let user = caller.user_id;
+        Ok(operations::execute(
+            &self.pool,
+            caller,
+            "journal_trade",
+            &args.operation_id,
+            args.confirmation_token.as_deref(),
+            json!(&args.command),
+            move |tx| Box::pin(apply(tx, user, args.command)),
+        )
+        .await)
     }
 }

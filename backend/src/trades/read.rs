@@ -52,11 +52,15 @@ pub struct TradeRow {
     pub strategy_label: Option<String>,
     pub issues: Value,
     pub annotation_id: Option<Uuid>,
+    pub anchor_key: Option<String>,
+    pub rule_count: Option<i32>,
+    pub answered_count: Option<i32>,
     pub notes: Option<Json<Value>>,
     pub initial_stop: Option<Decimal>,
     pub planned_risk: Option<Decimal>,
     /// The user's default risk per trade, for trades with neither of the above.
     pub default_risk: Option<Decimal>,
+    pub playbook: Option<Json<super::playbooks::PlaybookRef>>,
     pub edges: Json<Vec<LabelRef>>,
     pub entry_tactics: Json<Vec<LabelRef>>,
     pub tags: Json<Vec<LabelRef>>,
@@ -130,7 +134,8 @@ macro_rules! annotation_labels {
             label_list!("tag"),
             " AS tags, ",
             label_list!("mistake"),
-            " AS mistakes"
+            " AS mistakes, CASE WHEN a.playbook_id IS NOT NULL THEN json_build_object('id',a.playbook_id,
+             'name',a.playbook_snapshot->>'name','version',a.playbook_snapshot->'version','archived',a.playbook_snapshot->'archived') END AS playbook"
         )
     };
 }
@@ -141,6 +146,12 @@ pub(crate) const TRADE_COLUMNS: &str = concat!(
     t.open_quantity, t.avg_entry, t.avg_exit, t.gross, t.fees, t.net, t.income, t.entry_cost, t.return_pct,
     t.holding_seconds, t.fill_count, t.non_economic, t.related, t.strategy_label, t.issues,
     a.id AS annotation_id, a.notes, a.initial_stop, a.planned_risk,
+    COALESCE(a.anchor_fill_key, (SELECT f.fill_key FROM trade_fills f
+        WHERE f.user_id=t.user_id AND f.trade_id=t.id ORDER BY f.seq LIMIT 1),
+        (SELECT f.fill_key FROM trades c JOIN trade_fills f ON f.user_id=c.user_id AND f.trade_id=c.id
+            WHERE c.user_id=t.user_id AND c.parent_id=t.id ORDER BY c.opened_at, c.id, f.seq LIMIT 1)) AS anchor_key,
+    jsonb_array_length(a.playbook_snapshot->'entry_rules') + jsonb_array_length(a.playbook_snapshot->'exit_rules') AS rule_count,
+    CASE WHEN a.playbook_id IS NOT NULL THEN (SELECT count(*)::int FROM jsonb_object_keys(a.playbook_answers)) END AS answered_count,
     (SELECT s.default_risk FROM user_settings s WHERE s.user_id = t.user_id) AS default_risk, ",
     annotation_labels!(),
     ", ",
@@ -156,6 +167,7 @@ pub struct TradeFilter {
     pub status: Option<String>,
     pub direction: Option<String>,
     pub symbol: Option<String>,
+    pub playbook_id: Option<Uuid>,
     pub edge_id: Option<Uuid>,
     pub entry_tactic_id: Option<Uuid>,
     pub tag_id: Option<Uuid>,
@@ -177,16 +189,16 @@ pub enum TradeSort {
     NetAsc,
 }
 
-fn push_filters(
+pub(crate) fn push_filters(
     builder: &mut QueryBuilder<Postgres>,
     user_id: Uuid,
-    workspace_id: Uuid,
+    workspace_id: Option<Uuid>,
     filter: &TradeFilter,
 ) {
     builder.push(" WHERE t.user_id = ").push_bind(user_id);
-    builder
-        .push(" AND t.workspace_id = ")
-        .push_bind(workspace_id);
+    if let Some(w) = workspace_id {
+        builder.push(" AND t.workspace_id = ").push_bind(w);
+    }
     builder.push(" AND t.parent_id IS NULL");
     if let Some(status) = &filter.status {
         builder.push(" AND t.status = ").push_bind(status.clone());
@@ -208,6 +220,9 @@ fn push_filters(
             .push(" OR t.underlying LIKE ")
             .push_bind(format!("{symbol}%"))
             .push(")");
+    }
+    if let Some(id) = filter.playbook_id {
+        builder.push(" AND a.playbook_id = ").push_bind(id);
     }
     for label in [
         filter.edge_id,
@@ -258,10 +273,10 @@ pub async fn trades(
     let mut count: QueryBuilder<Postgres> = QueryBuilder::new(
         "SELECT count(*) FROM trades t LEFT JOIN trade_annotations a ON a.user_id = t.user_id AND a.trade_id = t.id AND a.orphaned_at IS NULL",
     );
-    push_filters(&mut count, user_id, workspace_id, filter);
+    push_filters(&mut count, user_id, Some(workspace_id), filter);
     let total: i64 = count.build_query_scalar().fetch_one(pool).await?;
     let mut list: QueryBuilder<Postgres> = QueryBuilder::new(format!("SELECT {TRADE_COLUMNS}"));
-    push_filters(&mut list, user_id, workspace_id, filter);
+    push_filters(&mut list, user_id, Some(workspace_id), filter);
     list.push(match sort {
         TradeSort::OpenedDesc => " ORDER BY t.opened_at DESC, t.id",
         TradeSort::OpenedAsc => " ORDER BY t.opened_at, t.id",
@@ -286,8 +301,8 @@ pub async fn trades_by_id(pool: &PgPool, user_id: Uuid, ids: &[String]) -> Resul
     .await?)
 }
 
-pub async fn trade(
-    pool: &PgPool,
+pub async fn trade<'a>(
+    pool: impl sqlx::Executor<'a, Database = Postgres>,
     user_id: Uuid,
     workspace_id: Uuid,
     id: &str,
@@ -551,6 +566,7 @@ pub struct AnnotationRow {
     pub notes: Json<Value>,
     pub initial_stop: Option<Decimal>,
     pub planned_risk: Option<Decimal>,
+    pub playbook: Option<Json<super::playbooks::PlaybookRef>>,
     pub edges: Json<Vec<LabelRef>>,
     pub entry_tactics: Json<Vec<LabelRef>>,
     pub tags: Json<Vec<LabelRef>>,
@@ -585,7 +601,11 @@ pub async fn orphaned_annotations(
     .await?)
 }
 
-pub async fn annotation(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<Option<AnnotationRow>> {
+pub async fn annotation<'a>(
+    pool: impl sqlx::Executor<'a, Database = Postgres>,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<Option<AnnotationRow>> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {ANNOTATION_COLUMNS} FROM trade_annotations a WHERE a.user_id = $1 AND a.id = $2"
     )))

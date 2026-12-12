@@ -13,6 +13,14 @@ use tradstry::{
 };
 
 async fn spawn(pool: PgPool) -> String {
+    spawn_with_clients(
+        pool,
+        vec!["https://claude.ai/oauth/claude-code-client-metadata".into()],
+    )
+    .await
+}
+
+async fn spawn_with_clients(pool: PgPool, write_clients: Vec<String>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let services = Services {
@@ -20,6 +28,7 @@ async fn spawn(pool: PgPool) -> String {
         mcp: Some(McpSettings {
             public_origin: origin.clone(),
             issuer: ISSUER.to_owned(),
+            write_clients,
             verifier: test_jwt::connected_app_verifier(),
         }),
         ..app::test_services(pool)
@@ -192,7 +201,7 @@ async fn get_overview_answers_with_the_apps_numbers(pool: PgPool) {
     .await;
     assert_eq!(called.status(), 200);
     let result: Value = called.json().await.unwrap();
-    let structured = &result["result"]["structuredContent"];
+    let structured = &result["result"]["structuredContent"]["data"];
     assert_eq!(
         (
             &structured["trades"],
@@ -299,26 +308,25 @@ async fn every_tool_and_prompt_is_listed_with_its_permission(pool: PgPool) {
         names,
         [
             "analyze",
-            "find_trades",
             "get_overview",
-            "get_trade",
+            "get_playbooks",
+            "get_trades",
             "journal_trade",
-            "link_plan",
-            "list_plans",
-            "open_positions",
-            "review_period",
-            "save_plan",
-            "size_position"
+            "manage_playbook",
+            "plan_trade",
+            "save_plan"
         ]
     );
     for tool in tools {
-        let writes =
-            ["journal_trade", "save_plan", "link_plan"].contains(&tool["name"].as_str().unwrap());
+        let writes = ["journal_trade", "manage_playbook", "save_plan"]
+            .contains(&tool["name"].as_str().unwrap());
         assert_eq!(
             tool["annotations"]["readOnlyHint"], !writes,
             "{}",
             tool["name"]
         );
+        assert_eq!(tool["outputSchema"]["type"], "object");
+        assert_eq!(tool["inputSchema"]["type"], "object", "{}", tool["name"]);
         let scopes = &tool["_meta"]["securitySchemes"][0]["scopes"];
         assert_eq!(
             scopes.as_array().unwrap().len(),
@@ -358,7 +366,7 @@ async fn every_tool_and_prompt_is_listed_with_its_permission(pool: PgPool) {
         .as_str()
         .unwrap();
     assert!(
-        message.contains("review_period") && message.contains("\"Paper\""),
+        message.contains("period_review") && message.contains("\"Paper\""),
         "{message}"
     );
 }
@@ -370,14 +378,42 @@ async fn read_tools_answer_from_the_journal(pool: PgPool) {
     let workspace = seed(&origin, &website).await;
     let token = test_jwt::connected_app_token("user-1", "tradstry:read");
 
+    let first = tool(
+        &origin,
+        &token,
+        "get_trades",
+        json!({"mode":"search","date_basis":"executed","limit":1}),
+    )
+    .await;
+    let cursor = &first["structuredContent"]["data"]["nextCursor"];
+    let next = tool(
+        &origin,
+        &token,
+        "get_trades",
+        json!({"mode":"search","date_basis":"executed","limit":1,"cursor":cursor}),
+    )
+    .await;
+    assert_eq!(next["structuredContent"]["data"]["total"], 3);
+    assert_eq!(
+        next["structuredContent"]["data"]["trades"][0]["symbol"],
+        "MSFT"
+    );
+    let changed = tool(
+        &origin,
+        &token,
+        "get_trades",
+        json!({"mode":"search","symbol":"MSFT","cursor":cursor}),
+    )
+    .await;
+    assert_eq!(changed["isError"], true);
     let by_symbol = tool(
         &origin,
         &token,
         "analyze",
-        json!({ "dimension": "symbol", "period": "all" }),
+        json!({ "mode":"breakdown","dimension": "symbol", "period": "all" }),
     )
     .await;
-    let groups: Vec<(String, String)> = by_symbol["structuredContent"]["groups"]
+    let groups: Vec<(String, String)> = by_symbol["structuredContent"]["data"]["groups"]
         .as_array()
         .unwrap()
         .iter()
@@ -416,7 +452,7 @@ async fn read_tools_answer_from_the_journal(pool: PgPool) {
         &origin,
         &token,
         "analyze",
-        json!({ "dimension": "mistake", "period": "all" }),
+        json!({ "mode":"breakdown","dimension": "mistake", "period": "all" }),
     )
     .await;
     assert!(
@@ -425,11 +461,22 @@ async fn read_tools_answer_from_the_journal(pool: PgPool) {
         text(&edges)
     );
 
-    let review = tool(&origin, &token, "review_period", json!({ "period": "all" })).await;
-    let review_data = &review["structuredContent"];
+    let review = tool(
+        &origin,
+        &token,
+        "analyze",
+        json!({ "mode":"period_review","period": "all" }),
+    )
+    .await;
+    let review_data = &review["structuredContent"]["data"];
     assert_eq!(review_data["bestTrades"][0]["symbol"], "AAPL");
     assert_eq!(review_data["worstTrades"][0]["symbol"], "MSFT");
     assert_eq!(review_data["unjournaledCount"], 2);
+    assert_eq!(
+        review_data["volume"]["total"], "4650.00",
+        "includes the open TSLA entry"
+    );
+    assert_eq!(review_data["volume"]["capitalDeployed"], "2600.00");
     assert!(
         text(&review).contains("2 trades have no journal note yet"),
         "{}",
@@ -439,36 +486,45 @@ async fn read_tools_answer_from_the_journal(pool: PgPool) {
     let losers = tool(
         &origin,
         &token,
-        "find_trades",
-        json!({ "outcome": "losers" }),
+        "get_trades",
+        json!({"mode":"search", "outcome": "losers" }),
     )
     .await;
-    assert_eq!(losers["structuredContent"]["total"], 1);
-    assert_eq!(losers["structuredContent"]["trades"][0]["symbol"], "MSFT");
+    assert_eq!(losers["structuredContent"]["data"]["total"], 1);
+    assert_eq!(
+        losers["structuredContent"]["data"]["trades"][0]["symbol"],
+        "MSFT"
+    );
     let early = tool(
         &origin,
         &token,
-        "find_trades",
-        json!({ "to": "2026-01-05", "status": "closed" }),
+        "get_trades",
+        json!({"mode":"search", "to": "2026-01-05", "status": "closed" }),
     )
     .await;
     assert_eq!(
-        early["structuredContent"]["total"], 1,
+        early["structuredContent"]["data"]["total"], 1,
         "opened by the end of Jan 5, New York time"
     );
     let bad_date = tool(
         &origin,
         &token,
-        "find_trades",
-        json!({ "from": "last week" }),
+        "get_trades",
+        json!({"mode":"search", "from": "last week" }),
     )
     .await;
     assert_eq!(bad_date["isError"], true);
 
-    let aapl_id = losers["structuredContent"]["trades"][0]["id"].clone();
-    let trade = tool(&origin, &token, "get_trade", json!({ "trade_id": aapl_id })).await;
+    let aapl_id = losers["structuredContent"]["data"]["trades"][0]["id"].clone();
+    let trade = tool(
+        &origin,
+        &token,
+        "get_trades",
+        json!({"mode":"detail", "trade_id": aapl_id }),
+    )
+    .await;
     assert_eq!(
-        trade["structuredContent"]["fills"]
+        trade["structuredContent"]["data"]["fills"]
             .as_array()
             .unwrap()
             .len(),
@@ -476,27 +532,28 @@ async fn read_tools_answer_from_the_journal(pool: PgPool) {
     );
     assert!(text(&trade).contains("No journal note yet"));
 
-    let open = tool(&origin, &token, "open_positions", json!({})).await;
-    assert_eq!(open["structuredContent"]["positions"][0]["symbol"], "TSLA");
+    let open = tool(&origin, &token, "get_trades", json!({"mode":"positions"})).await;
+    assert_eq!(
+        open["structuredContent"]["data"]["positions"][0]["symbol"],
+        "TSLA"
+    );
     assert!(text(&open).contains("no current prices"), "{}", text(&open));
 
     let sized = tool(
         &origin,
         &token,
-        "size_position",
-        json!({ "symbol": "nvda", "side": "long", "entry": 100, "stop": 95, "target": 110, "risk_dollars": 200, "workspace": "Paper" }),
+        "plan_trade", json!({"mode":"size","plan":{ "symbol": "nvda", "side": "long", "entry": 100, "stop": 95, "target": 110, "risk_dollars": 200, "workspace": "Paper" }}),
     )
     .await;
-    assert_eq!(sized["structuredContent"]["quantity"], "40");
-    assert_eq!(sized["structuredContent"]["rewardToRisk"], "2");
+    assert_eq!(sized["structuredContent"]["data"]["quantity"], "40");
+    assert_eq!(sized["structuredContent"]["data"]["rewardToRisk"], "2");
     let no_balance = tool(
         &origin,
         &token,
-        "size_position",
-        json!({ "symbol": "nvda", "side": "long", "entry": 100, "stop": 95, "risk_percent": 1, "workspace": "Paper" }),
+        "plan_trade", json!({"mode":"size","plan":{ "symbol": "nvda", "side": "long", "entry": 100, "stop": 95, "risk_percent": 1, "workspace": "Paper" }}),
     )
     .await;
-    assert_eq!(no_balance["isError"], true);
+    assert_eq!(no_balance["structuredContent"]["status"], "needs_input");
     assert!(
         text(&no_balance).contains("no account balance"),
         "{}",
@@ -506,60 +563,181 @@ async fn read_tools_answer_from_the_journal(pool: PgPool) {
 
 #[sqlx::test]
 async fn writes_need_the_write_permission(pool: PgPool) {
+    let legacy = spawn_with_clients(pool.clone(), vec![]).await;
     let origin = spawn(pool).await;
     let website = test_jwt::session_token("user-1", "ada@example.com", "Ada");
     seed(&origin, &website).await;
     let reader = test_jwt::connected_app_token("user-1", "tradstry:read");
+    let old_grant = test_jwt::connected_app_token("user-1", "tradstry:read tradstry:write");
     let refused = mcp(
-        &origin,
-        Some(&reader),
+        &legacy,
+        Some(&old_grant),
         "tools/call",
-        json!({ "name": "journal_trade", "arguments": { "trade_id": "x", "note": "hi" } }),
+        json!({"name":"manage_playbook","arguments":{}}),
     )
     .await;
     assert_eq!(refused.status(), 403);
-    let header = challenge(&refused);
-    assert!(header.contains(r#"error="insufficient_scope""#), "{header}");
-    assert!(
-        header.contains(r#"scope="tradstry:read tradstry:write""#),
-        "{header}"
+    assert_eq!(
+        refused.json::<Value>().await.unwrap()["error"],
+        "consent_required"
     );
-    let reads_still_work = tool(&origin, &reader, "list_plans", json!({})).await;
+    for name in ["manage_playbook", "journal_trade", "save_plan"] {
+        let refused = mcp(
+            &origin,
+            Some(&reader),
+            "tools/call",
+            json!({ "name": name, "arguments": { "trade_id": "x", "note": "hi" } }),
+        )
+        .await;
+        assert_eq!(refused.status(), 403);
+        let header = challenge(&refused);
+        assert!(header.contains(r#"error="insufficient_scope""#), "{header}");
+        assert!(
+            header.contains(r#"scope="tradstry:read tradstry:write""#),
+            "{header}"
+        );
+    }
+    let reads_still_work = tool(&origin, &reader, "plan_trade", json!({"mode":"list"})).await;
     assert_eq!(reads_still_work["isError"], false);
 }
 
 #[sqlx::test]
-async fn journaling_and_plans_reach_the_app(pool: PgPool) {
+async fn journal_patches_preserve_history_and_confirm_replacements(pool: PgPool) {
     let origin = spawn(pool).await;
     let website = test_jwt::session_token("user-1", "ada@example.com", "Ada");
     let workspace = seed(&origin, &website).await;
     let writer = test_jwt::connected_app_token("user-1", "tradstry:read tradstry:write");
-    let msft = tool(&origin, &writer, "find_trades", json!({ "symbol": "MSFT" })).await["structuredContent"]["trades"][0]["id"]
-        .clone();
-
-    let first = tool(
+    let search = json!({"mode":"search","symbol":"MSFT"});
+    let found = tool(&origin, &writer, "get_trades", search.clone()).await;
+    let msft = found["structuredContent"]["data"]["trades"][0]["id"].clone();
+    graphql(
+        &origin,&website,
+        "mutation($w:ID!,$t:ID!){
+            saveTradeAnnotation(workspaceId:$w,tradeId:$t,input:{behavior:{conviction:2,revengeTrade:true}}){version}
+        }",
+        json!({"w":workspace,"t":msft}),
+    ).await;
+    let found = tool(&origin, &writer, "get_trades", search).await;
+    let row = &found["structuredContent"]["data"]["trades"][0];
+    let edge = tool(
         &origin,
         &writer,
-        "journal_trade",
-        json!({ "trade_id": msft, "note": "Chased the open.", "mistakes": ["Chased entry"], "edges": ["Gap fill"],
-            "conviction": 2, "revenge_trade": true }),
+        "manage_playbook",
+        json!({
+            "operation_id":tradstry::db::new_id(),
+            "command":{
+                "target":"label","action":"create","kind":"edge",
+                "fields":{"name":"Gap fill"}
+            }
+        }),
     )
     .await;
-    assert_eq!(first["isError"], false, "{}", text(&first));
+    assert_eq!(edge["structuredContent"]["status"], "saved", "{edge}");
+    let edge_id = &edge["structuredContent"]["data"]["id"];
+    let created = tool(
+        &origin,
+        &writer,
+        "manage_playbook",
+        json!({
+            "operation_id":tradstry::db::new_id(),
+            "command":{
+                "target":"playbook","action":"create",
+                "fields":{"name":"ORB",
+                "entry_rules":[{"text":"Wait for open"}],
+                "exit_rules":[{"text":"Use stop"}],"edge_ids":[edge_id]}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(created["structuredContent"]["status"], "saved", "{created}");
+    let book = &created["structuredContent"]["data"];
+    let enter = &book["entryRules"][0]["id"];
+    let exit = &book["exitRules"][0]["id"];
+    let mut command = json!({
+        "operation_id":row["operationId"],
+        "command":{
+            "trade_id":msft,"revision":row["revision"],"note":"Chased the open.",
+            "create_mistakes":["Chased entry"],
+            "playbook":{
+                "action":"apply","playbook_id":book["id"],"version":1,
+                "edge_ids":[edge_id],"entry_tactic_ids":[]
+            },
+            "answers":[{"rule_id":enter,"state":"followed"}]
+        }
+    });
+    let missing = tool(&origin, &writer, "journal_trade", command.clone()).await;
+    assert_eq!(
+        missing["structuredContent"]["status"], "needs_input",
+        "{missing}"
+    );
+    let labels = tool(
+        &origin,
+        &writer,
+        "get_playbooks",
+        json!({"mode":"labels","kind":"mistake"}),
+    )
+    .await;
+    assert_eq!(
+        labels["structuredContent"]["data"]["total"], 0,
+        "incomplete operation must roll back labels"
+    );
+    command["command"]["save_partial"] = json!(true);
+    let (first, retry) = tokio::join!(
+        tool(&origin, &writer, "journal_trade", command.clone()),
+        tool(&origin, &writer, "journal_trade", command.clone())
+    );
+    let (first, retry) = if first["structuredContent"]["status"] == "saved" {
+        (first, retry)
+    } else {
+        (retry, first)
+    };
+    assert_eq!(first["structuredContent"]["status"], "saved", "{first}");
+    assert_eq!(retry["structuredContent"]["status"], "replayed", "{retry}");
+    assert_eq!(
+        first["structuredContent"]["data"]["trade"]["pendingRules"],
+        1
+    );
+    let queue = json!({"mode":"review_queue","date":"2026-01-06","workspace":"Paper"});
+    let pending = tool(&origin, &writer, "get_trades", queue.clone()).await;
+    let item = &pending["structuredContent"]["data"]["trades"][0];
+    assert_eq!(item["review"]["pending"][0]["id"], *exit, "{pending}");
     let second = tool(
         &origin,
         &writer,
         "journal_trade",
-        json!({ "trade_id": msft, "note": "Size was right." }),
+        json!({
+            "operation_id":item["operationId"],
+            "command":{
+                "trade_id":msft,"revision":item["revision"],
+                "note":"Size was right.",
+                "answers":[{"rule_id":exit,"state":"followed"}]
+            }
+        }),
     )
     .await;
-    let note = second["structuredContent"]["note"].as_str().unwrap();
+    assert_eq!(
+        second["structuredContent"]["data"]["review"]["overall"]["followed"], 2,
+        "{second}"
+    );
+    let complete = tool(&origin, &writer, "get_trades", queue).await;
+    assert_eq!(complete["structuredContent"]["data"]["total"], 0);
+    let detail = tool(
+        &origin,
+        &writer,
+        "get_trades",
+        json!({"mode":"detail","trade_id":msft}),
+    )
+    .await;
+    let note = detail["structuredContent"]["data"]["note"]
+        .as_str()
+        .unwrap();
+    assert_eq!(note.matches("Chased the open.").count(), 1);
     assert!(
         note.contains("Chased the open.") && note.contains("Size was right."),
         "appending keeps the first note: {note}"
     );
     assert_eq!(
-        second["structuredContent"]["trade"]["mistakes"],
+        second["structuredContent"]["data"]["trade"]["mistakes"],
         json!(["Chased entry"]),
         "labels stay"
     );
@@ -578,50 +756,151 @@ async fn journaling_and_plans_reach_the_app(pool: PgPool) {
     let by_mistake = tool(
         &origin,
         &writer,
-        "find_trades",
-        json!({ "label": "chased entry" }),
+        "get_trades",
+        json!({"mode":"search", "label": "chased entry" }),
     )
     .await;
     assert_eq!(
-        by_mistake["structuredContent"]["total"], 1,
+        by_mistake["structuredContent"]["data"]["total"], 1,
         "labels are found by name, any case"
     );
 
-    let saved = tool(
+    let report = tool(
         &origin,
         &writer,
-        "save_plan",
-        json!({ "symbol": "tsla", "side": "long", "entry": 300, "stop": 290, "risk_dollars": 100, "workspace": "Paper", "note": "Base breakout" }),
+        "analyze",
+        json!({"mode":"playbooks","adherence":"all_followed","rank_by":"net"}),
     )
     .await;
-    assert_eq!(saved["structuredContent"]["quantity"], "10");
-    let plan_id = saved["structuredContent"]["planId"].clone();
-    let open_plans = tool(&origin, &writer, "list_plans", json!({})).await;
     assert_eq!(
-        open_plans["structuredContent"]["plans"][0]["note"],
-        "Base breakout"
+        report["structuredContent"]["data"]["playbooks"][0]["selected"]["closed"], 1,
+        "{report}"
     );
+    let current = &detail["structuredContent"]["data"];
+    let mut edit = json!({"operation_id":current["operationId"],"command":{"trade_id":msft,"revision":current["revision"],"answers":[{"rule_id":exit,"state":"broken"}]}});
+    let preview = tool(&origin, &writer, "journal_trade", edit.clone()).await;
+    assert_eq!(
+        preview["structuredContent"]["status"], "confirmation_required",
+        "{preview}"
+    );
+    edit["confirmation_token"] = preview["structuredContent"]["data"]["confirmationToken"].clone();
+    let mut wrong = edit.clone();
+    wrong["command"]["note"] = json!("Not approved");
+    assert_eq!(
+        tool(&origin, &writer, "journal_trade", wrong).await["isError"],
+        true
+    );
+    let mut stale = edit.clone();
+    stale["operation_id"] = json!(tradstry::db::new_id());
+    stale.as_object_mut().unwrap().remove("confirmation_token");
+    let old_preview = tool(&origin, &writer, "journal_trade", stale.clone()).await;
+    stale["confirmation_token"] =
+        old_preview["structuredContent"]["data"]["confirmationToken"].clone();
+    let confirmed = tool(&origin, &writer, "journal_trade", edit).await;
+    assert_eq!(
+        confirmed["structuredContent"]["data"]["review"]["overall"]["broken"], 1,
+        "{confirmed}"
+    );
+    let rejected = tool(&origin, &writer, "journal_trade", stale).await;
+    assert_eq!(
+        rejected["structuredContent"]["data"]["code"], "conflict",
+        "{rejected}"
+    );
+}
 
-    let tsla =
-        tool(&origin, &writer, "open_positions", json!({})).await["structuredContent"]["positions"]
-            [0]["id"]
-            .clone();
+#[sqlx::test]
+async fn changed_balance_requires_approval_before_a_plan_is_saved_and_linked(pool: PgPool) {
+    let origin = spawn(pool).await;
+    let website = test_jwt::session_token("user-1", "ada@example.com", "Ada");
+    let workspace = seed(&origin, &website).await;
+    let writer = test_jwt::connected_app_token("user-1", "tradstry:read tradstry:write");
+    let rule = "mutation($w:ID!,$input:PlanningRuleInput!){savePlanningRule(workspaceId:$w,input:$input){balance}}";
+    graphql(
+        &origin,
+        &website,
+        rule,
+        json!({"w":workspace,"input":{"manualBalance":"5000","riskPercent":"1"}}),
+    )
+    .await;
+    let idea = json!({"symbol":"tsla","side":"long","entry":300,"stop":290,"workspace":"Paper"});
+    let sized = tool(
+        &origin,
+        &writer,
+        "plan_trade",
+        json!({"mode":"size","plan":idea}),
+    )
+    .await;
+    let size = &sized["structuredContent"]["data"];
+    assert_eq!(size["quantity"], "5", "{sized}");
+    graphql(
+        &origin,
+        &website,
+        rule,
+        json!({"w":workspace,"input":{"manualBalance":"10000","riskPercent":"1"}}),
+    )
+    .await;
+    let mut create = json!({
+        "operation_id":size["operationId"],
+        "command":{"action":"create","plan":idea,"note":"Base breakout","calculation_fingerprint":size["calculationFingerprint"]}
+    });
+    let resized = tool(&origin, &writer, "save_plan", create.clone()).await;
+    assert_eq!(
+        resized["structuredContent"]["status"], "confirmation_required",
+        "{resized}"
+    );
+    create["confirmation_token"] =
+        resized["structuredContent"]["data"]["confirmationToken"].clone();
+    let saved = tool(&origin, &writer, "save_plan", create.clone()).await;
+    assert_eq!(
+        saved["structuredContent"]["data"]["quantity"], "10",
+        "{saved}"
+    );
+    assert_eq!(
+        tool(&origin, &writer, "save_plan", create).await["structuredContent"]["status"],
+        "replayed"
+    );
+    let plan_id = saved["structuredContent"]["data"]["planId"].clone();
+    let open_plans = tool(&origin, &writer, "plan_trade", json!({"mode":"list"})).await;
+    assert_eq!(open_plans["structuredContent"]["data"]["total"], 1);
+    let plan = tool(
+        &origin,
+        &writer,
+        "plan_trade",
+        json!({"mode":"detail","plan_id":plan_id}),
+    )
+    .await;
+    assert_eq!(plan["structuredContent"]["data"]["note"], "Base breakout");
+    let open = tool(&origin, &writer, "get_trades", json!({"mode":"positions"})).await;
+    let position = &open["structuredContent"]["data"]["positions"][0];
+    let tsla = &position["id"];
     let linked = tool(
         &origin,
         &writer,
-        "link_plan",
-        json!({ "plan_id": plan_id, "trade_id": tsla }),
+        "save_plan",
+        json!({
+            "operation_id":position["operationId"],
+            "command":{
+                "action":"link","plan_id":plan_id,
+                "plan_revision":plan["structuredContent"]["data"]["revision"],"trade_id":tsla,
+                "trade_revision":position["revision"]
+            }
+        }),
     )
     .await;
     assert_eq!(linked["isError"], false, "{}", text(&linked));
-    let trade =
-        tool(&origin, &writer, "get_trade", json!({ "trade_id": tsla })).await["structuredContent"]
-            .clone();
+    let trade = tool(
+        &origin,
+        &writer,
+        "get_trades",
+        json!({"mode":"detail", "trade_id": tsla }),
+    )
+    .await["structuredContent"]["data"]
+        .clone();
     assert_eq!(
         (&trade["initialStop"], &trade["plannedRisk"]),
-        (&json!("290"), &json!("100"))
+        (&json!("290"), &json!("100.00"))
     );
     assert_eq!(trade["plan"]["note"], "Base breakout");
-    let none_open = tool(&origin, &writer, "list_plans", json!({})).await;
-    assert_eq!(none_open["structuredContent"]["plans"], json!([]));
+    let none_open = tool(&origin, &writer, "plan_trade", json!({"mode":"list"})).await;
+    assert_eq!(none_open["structuredContent"]["data"]["plans"], json!([]));
 }

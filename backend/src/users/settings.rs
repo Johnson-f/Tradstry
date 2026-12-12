@@ -63,7 +63,10 @@ impl From<sqlx::Error> for SettingsError {
 
 type Row = (Option<Decimal>, Decimal, String, String, String);
 
-pub async fn get(pool: &PgPool, user_id: Uuid) -> anyhow::Result<Settings> {
+pub async fn get<'a>(
+    pool: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+    user_id: Uuid,
+) -> anyhow::Result<Settings> {
     let row: Option<Row> = sqlx::query_as(
         "SELECT default_risk, breakeven_band, time_zone, week_start, default_period
          FROM user_settings WHERE user_id = $1",

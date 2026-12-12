@@ -39,6 +39,7 @@ pub struct JournalLabel {
     archived: bool,
     /// Journal entries using it, across every workspace.
     trade_count: i64,
+    playbook_count: i64,
 }
 
 impl From<Label> for JournalLabel {
@@ -52,6 +53,7 @@ impl From<Label> for JournalLabel {
             position: label.position,
             archived: label.archived_at.is_some(),
             trade_count: label.trade_count,
+            playbook_count: label.playbook_count,
         }
     }
 }

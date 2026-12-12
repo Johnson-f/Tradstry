@@ -491,6 +491,7 @@ pub async fn undo_decision(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<()>
 
 #[derive(Clone, Debug, Default)]
 pub struct AnnotationInput {
+    pub playbook_change: Option<super::playbooks::PlaybookChange>,
     pub notes: NoteDocument,
     pub edge_ids: Vec<Uuid>,
     pub entry_tactic_ids: Vec<Uuid>,
@@ -541,8 +542,8 @@ fn unique(ids: &[Uuid]) -> Vec<Uuid> {
 
 /// The fill a journal entry anchors to: the trade's first, or for a strategy
 /// its first leg's first.
-pub(super) async fn anchor_fill(
-    pool: &PgPool,
+pub(crate) async fn anchor_fill(
+    pool: &mut sqlx::PgConnection,
     user_id: Uuid,
     workspace_id: Uuid,
     trade_id: &str,
@@ -554,7 +555,7 @@ pub(super) async fn anchor_fill(
     .bind(user_id)
     .bind(workspace_id)
     .bind(trade_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *pool)
     .await?;
     if let Some(anchor) = anchor {
         return Ok(anchor);
@@ -562,12 +563,12 @@ pub(super) async fn anchor_fill(
     let child: Option<String> = sqlx::query_scalar(
         "SELECT f.fill_key FROM trades t JOIN trades c ON c.user_id = t.user_id AND c.parent_id = t.id
          JOIN trade_fills f ON f.user_id = c.user_id AND f.trade_id = c.id
-         WHERE t.user_id = $1 AND t.workspace_id = $2 AND t.id = $3 ORDER BY c.opened_at, f.seq LIMIT 1",
+         WHERE t.user_id = $1 AND t.workspace_id = $2 AND t.id = $3 ORDER BY c.opened_at, c.id, f.seq LIMIT 1",
     )
     .bind(user_id)
     .bind(workspace_id)
     .bind(trade_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *pool)
     .await?;
     child.ok_or(TradeError::NotFound)
 }
@@ -583,29 +584,85 @@ pub async fn save_annotation(
     expected_version: Option<i32>,
     input: &AnnotationInput,
 ) -> Result<Uuid> {
+    Ok(save_entry(
+        pool,
+        image_dir,
+        user_id,
+        workspace_id,
+        trade_id,
+        expected_version,
+        input,
+    )
+    .await?
+    .0
+    .id)
+}
+
+pub(crate) async fn save_entry(
+    pool: &PgPool,
+    image_dir: &std::path::Path,
+    user_id: Uuid,
+    workspace_id: Uuid,
+    trade_id: &str,
+    expected_version: Option<i32>,
+    input: &AnnotationInput,
+) -> Result<(
+    super::read::AnnotationRow,
+    Option<super::playbooks::PlaybookReview>,
+)> {
+    let mut tx = pool.begin().await?;
+    let (row, review, removed) = save_entry_in(
+        &mut tx,
+        user_id,
+        workspace_id,
+        trade_id,
+        expected_version,
+        input,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    super::note_images::purge_removed(pool, image_dir, &removed).await;
+    Ok((row, review))
+}
+
+pub(crate) async fn save_entry_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    workspace_id: Uuid,
+    trade_id: &str,
+    expected_version: Option<i32>,
+    input: &AnnotationInput,
+    initial_answers: Option<Vec<super::playbooks::RuleAnswer>>,
+) -> Result<(
+    super::read::AnnotationRow,
+    Option<super::playbooks::PlaybookReview>,
+    Vec<Uuid>,
+)> {
     validate_annotation(input)?;
     let b = &input.behavior;
-    let anchor = anchor_fill(pool, user_id, workspace_id, trade_id).await?;
-    let chosen = [
+    rebuild::lock(tx, user_id).await?;
+    labels::lock(tx, user_id).await?;
+    let anchor = anchor_fill(tx, user_id, workspace_id, trade_id).await?;
+    let mut chosen = [
         (unique(&input.edge_ids), LabelKind::Edge),
         (unique(&input.entry_tactic_ids), LabelKind::EntryTactic),
         (unique(&input.tag_ids), LabelKind::Tag),
         (unique(&input.mistake_ids), LabelKind::Mistake),
     ];
-    let mut tx = pool.begin().await?;
     let existing: Option<(Uuid, i32)> = sqlx::query_as(
         "SELECT id, record_version FROM trade_annotations
          WHERE user_id = $1 AND trade_id = $2 AND orphaned_at IS NULL FOR UPDATE",
     )
     .bind(user_id)
     .bind(trade_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let choices: Vec<(Uuid, LabelKind)> = chosen
         .iter()
         .flat_map(|(ids, kind)| ids.iter().map(|id| (*id, *kind)))
         .collect();
-    labels::check_choices(&mut tx, user_id, existing.map(|(id, _)| id), &choices).await?;
+    labels::check_choices(tx, user_id, existing.map(|(id, _)| id), &choices).await?;
 
     let id = match (existing, expected_version) {
         (Some((id, version)), Some(expected)) if version == expected => {
@@ -627,11 +684,11 @@ pub async fn save_annotation(
             .bind(b.revenge_trade)
             .bind(b.broke_thirty_minute_rule)
             .bind(b.rule_adherence)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
             sqlx::query("DELETE FROM trade_annotation_labels WHERE annotation_id = $1")
                 .bind(id)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             id
         }
@@ -658,7 +715,7 @@ pub async fn save_annotation(
             .bind(b.revenge_trade)
             .bind(b.broke_thirty_minute_rule)
             .bind(b.rule_adherence)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(|error| match error {
                 sqlx::Error::Database(db) if db.is_unique_violation() => TradeError::Conflict,
@@ -667,9 +724,23 @@ pub async fn save_annotation(
             id
         }
     };
+    if let Some(change) = &input.playbook_change {
+        super::playbooks::change(tx, user_id, id, change, &mut chosen).await?;
+        if let Some(answers) = initial_answers {
+            use super::playbooks::{PlaybookAction, PlaybookChange};
+            let answer = PlaybookChange {
+                action: PlaybookAction::Answer,
+                id: change.id.clone(),
+                version: change.version,
+                answers: Some(answers),
+                edge_ids: None,
+                entry_tactic_ids: None,
+            };
+            super::playbooks::change(tx, user_id, id, &answer, &mut chosen).await?;
+        }
+    }
     let removed =
-        super::note_images::attach(&mut tx, user_id, workspace_id, trade_id, id, &input.notes.0)
-            .await?;
+        super::note_images::attach(tx, user_id, workspace_id, trade_id, id, &input.notes.0).await?;
     for (ids, kind) in &chosen {
         sqlx::query(
             "INSERT INTO trade_annotation_labels (annotation_id, label_id, kind) SELECT $1, unnest($2::uuid[]), $3",
@@ -677,12 +748,18 @@ pub async fn save_annotation(
         .bind(id)
         .bind(ids)
         .bind(kind.as_str())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
-    tx.commit().await?;
-    super::note_images::purge_removed(pool, image_dir, &removed).await;
-    Ok(id)
+    let row = super::read::annotation(&mut **tx, user_id, id)
+        .await?
+        .ok_or(TradeError::NotFound)?;
+    let review = if row.playbook.is_some() {
+        Some(super::playbooks::review(tx, user_id, id, row.record_version).await?)
+    } else {
+        None
+    };
+    Ok((row, review, removed))
 }
 
 /// Moves an orphaned journal entry onto a trade that has none.
@@ -692,34 +769,33 @@ pub async fn reassign_annotation(
     id: Uuid,
     trade_id: &str,
 ) -> Result<()> {
-    let annotation = super::read::annotation(pool, user_id, id)
-        .await?
-        .ok_or(TradeError::NotFound)?;
-    let anchor: Option<String> = sqlx::query_scalar(
-        "SELECT f.fill_key FROM trades t JOIN trade_fills f ON f.user_id = t.user_id AND f.trade_id = t.id
-         WHERE t.user_id = $1 AND t.workspace_id = $2 AND t.id = $3 ORDER BY f.seq LIMIT 1",
+    let mut tx = pool.begin().await?;
+    rebuild::lock(&mut tx, user_id).await?;
+    let workspace = sqlx::query_scalar::<_, Uuid>(
+        "SELECT workspace_id FROM trade_annotations
+         WHERE user_id = $1 AND id = $2 AND orphaned_at IS NOT NULL FOR UPDATE",
     )
     .bind(user_id)
-    .bind(annotation.workspace_id)
-    .bind(trade_id)
-    .fetch_optional(pool)
-    .await?;
-    let anchor = anchor.ok_or(TradeError::NotFound)?;
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(TradeError::NotFound)?;
+    let anchor = anchor_fill(&mut tx, user_id, workspace, trade_id).await?;
     sqlx::query(
-        "UPDATE trade_annotations SET trade_id = $3, anchor_fill_key = $4, orphaned_at = NULL, updated_at = now(),
-            record_version = record_version + 1
-         WHERE id = $1 AND user_id = $2",
+        "UPDATE trade_annotations SET trade_id = $3, anchor_fill_key = $4, orphaned_at = NULL,
+            updated_at = now(), record_version = record_version + 1 WHERE id = $1 AND user_id = $2",
     )
     .bind(id)
     .bind(user_id)
     .bind(trade_id)
     .bind(anchor)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|error| match error {
         sqlx::Error::Database(db) if db.is_unique_violation() => TradeError::Conflict,
         other => other.into(),
     })?;
+    tx.commit().await?;
     Ok(())
 }
 

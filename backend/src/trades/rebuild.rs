@@ -17,13 +17,18 @@ pub struct RebuildSummary {
     pub duration_ms: i32,
 }
 
+pub(crate) async fn lock(conn: &mut sqlx::PgConnection, user_id: Uuid) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('trades:' || $1::text, 0))")
+        .bind(user_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 pub async fn rebuild(pool: &PgPool, user_id: Uuid) -> Result<RebuildSummary> {
     let started = Instant::now();
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('trades:' || $1::text, 0))")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+    lock(&mut tx, user_id).await?;
     let loaded = store::load(&mut tx, user_id).await?;
     let output = compute(&loaded.input);
     let mut issues = output.issues.clone();

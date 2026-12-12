@@ -94,7 +94,7 @@ pub fn router(state: AppState, cors_allowed_origins: Vec<HeaderValue>) -> Router
     let mcp = state
         .mcp
         .clone()
-        .map(|settings| mcp::router(state.pool.clone(), settings, state.note_images_dir.clone()))
+        .map(|settings| mcp::router(state.pool.clone(), settings))
         .unwrap_or_default();
     Router::new()
         .route("/health", get(health))

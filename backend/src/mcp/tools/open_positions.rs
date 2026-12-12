@@ -1,47 +1,22 @@
-//! `open_positions`: what the user holds now, with unrealised P&L where the
-//! brokerage has reported a price.
-
-use axum::http::request::Parts;
-use rmcp::{
-    ErrorData,
-    handler::server::{tool::Extension, wrapper::Parameters},
-    model::CallToolResult,
-    tool, tool_router,
-};
-use rust_decimal::Decimal;
-use schemars::JsonSchema;
-use serde::Deserialize;
-use serde_json::json;
-
+//! Position marks are read from stored holdings only.
 use super::{
     TradstryMcp,
-    common::{caller, internal, plural, reads, respond, signed_money, tool_error, trade_brief},
+    common::{internal, page, plural, respond, signed_money, tool_error, trade_brief},
 };
-use crate::trades::read;
-
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-pub struct OpenPositionsArgs {
-    /// A workspace name or ID. Leave it out to include every workspace.
-    pub workspace: Option<String>,
-}
-
-#[tool_router(router = open_positions_router, vis = "pub(super)")]
+use crate::{mcp::McpCaller, trades::read};
+use rmcp::{ErrorData, model::CallToolResult};
+use rust_decimal::Decimal;
+use serde_json::json;
 impl TradstryMcp {
-    /// Open positions with entry, size, the latest price and unrealised P&L
-    /// (prices come from linked brokerage holdings; manual workspaces have none).
-    #[tool(
-        name = "open_positions",
-        meta = reads(),
-        annotations(title = "Open positions", read_only_hint = true, open_world_hint = false)
-    )]
-    async fn open_positions(
+    pub(super) async fn open_positions(
         &self,
-        Parameters(args): Parameters<OpenPositionsArgs>,
-        Extension(parts): Extension<Parts>,
+        caller: &McpCaller,
+        workspace: Option<String>,
+        limit: Option<u32>,
+        cursor: Option<String>,
     ) -> Result<CallToolResult, ErrorData> {
-        let caller = caller(&parts)?;
         let workspaces = match self
-            .workspace_list(caller.user_id, args.workspace.as_deref())
+            .workspace_list(caller.user_id, workspace.as_deref())
             .await?
         {
             Ok(workspaces) => workspaces,
@@ -86,9 +61,25 @@ impl TradstryMcp {
                 signed_money(unrealized_total)
             )
         };
-        Ok(respond(
-            summary,
-            json!({ "positions": positions, "unrealizedTotal": unrealized_total.round_dp(2) }),
-        ))
+        positions.sort_by_key(|v| {
+            (
+                std::cmp::Reverse(v["openedAt"].as_str().unwrap_or_default().to_owned()),
+                v["id"].to_string(),
+            )
+        });
+        let (range, mut data) = match page(
+            caller.user_id,
+            json!(["positions", workspaces]),
+            cursor.as_deref(),
+            limit,
+            positions.len(),
+        ) {
+            Ok(v) => v,
+            Err(e) => return Ok(tool_error(e)),
+        };
+        data["positions"] = json!(&positions[range]);
+        data["priced"] = json!(priced);
+        data["unrealizedTotal"] = json!((priced > 0).then(|| unrealized_total.round_dp(2)));
+        Ok(respond(summary, data))
     }
 }

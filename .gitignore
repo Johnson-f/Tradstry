@@ -5,3 +5,4 @@ docs/plans/
 deploy/.env
 deploy/backend.env
 deploy/deploy.env*
+/backups/

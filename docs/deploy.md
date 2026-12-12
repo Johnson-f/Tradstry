@@ -11,6 +11,7 @@ CI and deploys run on Semaphore. Every push to `master` that passes deploys the 
    - On `master`, it saves the compiled dependencies to Semaphore's cache, keyed on `Cargo.lock`.
 2. **Website**, on a 2-core machine: lint, tests and build.
 3. **Image**, on `master` only: builds the root `Dockerfile` and pushes `ghcr.io/johnson-f/tradstry-backend:sha-<commit>`. The package is private.
+   - Builds `recovery-<commit>` from the reviewed release in `deploy/recovery-base`, with the candidate's complete migration set. This image disables the legacy MCP endpoint.
    - Only the compiled dependencies are cached, as `cache-deps` in that package.
    - They're rebuilt only when `Cargo.lock` changes.
 
@@ -27,7 +28,9 @@ When all three pass on `master`, the pipeline promotes itself to `.semaphore/dep
    - pulls its image in a throwaway Docker config, using a read-only token passed on stdin, so no registry credential stays on the server;
    - starts `deploy/compose.yml`, waits for every health check, reloads Caddy and checks the backend once more.
 
-   If any step fails, it restores the previous commit and image.
+   Before a migration upgrade, it verifies the recovery image's source and candidate labels and saves a database dump on the server. If the running release differs from `deploy/recovery-base`, deployment stops before applying migrations.
+
+   If a failure happens before migration starts, it restores the previous commit and image. After migration starts, it uses the verified recovery image with the previous configuration. The database stays at its upgraded schema. Recovery must pass the normal health check.
 2. **Tag as latest.** Tags the deployed image `latest`.
 
 ## Production layout
@@ -43,6 +46,12 @@ When all three pass on `master`, the pipeline promotes itself to `.semaphore/dep
 Secrets live only on the server, in two files next to `deploy/compose.yml`. Both are ignored by Git and have examples in the repo:
 - `deploy/.env` holds `POSTGRES_PASSWORD`;
 - `deploy/backend.env` holds the backend's keys.
+
+Keep `MCP_V2_WRITE_CLIENTS` empty until the [MCP release checks](mcp.md#deploying) pass. The allowlist must exclude any client that can present legacy write consent. Ship migration `0004_mcp_operations.sql` after `0003_playbooks.sql` and keep both when rolling back the application.
+
+The current recovery base is approved for the additive migrations 0003 and 0004. For another schema change, review compatibility and update `deploy/recovery-base` to the actual deployed release. The recovery preparation refuses changes or deletions to existing migration files. Test the prepared backend against an already upgraded database before shipping.
+
+Pre-migration database dumps are kept in `/srv/tradstry/backups/` with restricted permissions. The release checks the dump archive can be read. Full restoration should be rehearsed separately and must not overwrite newer trader data. Publish backend-dependent website changes only after the backend release is healthy.
 
 ## One-time setup
 

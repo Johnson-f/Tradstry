@@ -92,6 +92,7 @@ blocks:
           commands:
             - printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
             - docker buildx create --use --driver docker-container --name tradstry
+            - bash .semaphore/build-recovery.sh
             # Only the compiled dependencies are cached, in the private
             # package itself, so a release compiles just the backend crate.
             - >-

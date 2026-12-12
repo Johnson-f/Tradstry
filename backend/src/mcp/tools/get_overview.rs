@@ -21,6 +21,7 @@ use super::{
 use crate::mcp::period::Period;
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct OverviewArgs {
     /// The window of closed trades: today, 1w, 1m, 3m, 6m, ytd, 1y or all. Defaults to 1m.
     #[serde(default)]
@@ -31,6 +32,7 @@ pub struct OverviewArgs {
 
 #[tool_router(router = get_overview_router, vis = "pub(super)")]
 impl TradstryMcp {
+    /// List workspaces, stored balances, open counts, labels, checklist coverage, execution dollar volume and capital deployed.
     /// How the user is doing: P&L, win rate, expectancy in dollars and R,
     /// profit factor, drawdown and streaks for closed trades in a period.
     #[tool(
@@ -51,8 +53,54 @@ impl TradstryMcp {
             Ok(workspace) => workspace,
             Err(message) => return Ok(tool_error(message)),
         };
+        let user = caller.user_id;
+        let window = args.period.window();
+        let scope_id = workspace.as_ref().map(|w| w.id);
+        let mut accounts = vec![];
+        let workspaces = match &workspace {
+            Some(w) => vec![w.clone()],
+            None => self.workspaces(user).await?,
+        };
+        for w in workspaces {
+            let rule = crate::trades::plans::rule(&self.pool, user, w.id)
+                .await
+                .map_err(super::common::internal)?;
+            let open: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM trades WHERE user_id=$1 AND workspace_id=$2
+                 AND status='open' AND parent_id IS NULL",
+            )
+            .bind(user)
+            .bind(w.id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(super::common::internal)?;
+            accounts.push(json!({
+                "id":w.id,"name":w.name,"balance":rule.balance,
+                "balanceSource":super::plan_args::balance_source(rule.source),
+                "balanceAsOf":rule.as_of,"openPositions":open,"riskPercent":rule.risk_percent
+            }));
+        }
+        let mut counts = json!({"edge":0,"entry_tactic":0,"tag":0,"mistake":0});
+        let labels=sqlx::query_as::<_,(String,i64)>(
+            "SELECT kind,count(*) FROM journal_labels WHERE user_id=$1 AND archived_at IS NULL GROUP BY kind"
+        ).bind(user).fetch_all(&self.pool).await.map_err(super::common::internal)?;
+        for (kind, n) in labels {
+            counts[kind] = json!(n);
+        }
+        let coverage =
+            crate::analytics::playbook_report(&self.pool, user, scope_id, window.from, window.to)
+                .await
+                .map_err(super::common::internal)?
+                .coverage();
+        let volume =
+            crate::analytics::volume_in(&self.pool, user, scope_id, window.from, window.to)
+                .await
+                .map_err(super::common::internal)?;
+        let all_time = crate::analytics::volume_in(&self.pool, user, scope_id, None, None)
+            .await
+            .map_err(super::common::internal)?;
         let stats = self
-            .stats(caller.user_id, workspace.as_ref(), args.period)
+            .stats(caller.user_id, workspace.as_ref(), window)
             .await?;
         let scope = workspace
             .as_ref()
@@ -81,7 +129,8 @@ impl TradstryMcp {
         Ok(respond(
             summary,
             json!({
-                "period": args.period.phrase(),
+                "period": args.period.phrase(),"from":window.from,"toExclusive":window.to,"workspaceId":scope_id,"workspaces":accounts,"activeLabels":counts,
+                "volume":volume,"allTimeVolume":all_time,"reviewCoverage":coverage,
                 "workspace": workspace.as_ref().map(|w| &w.name),
                 "trades": stats.trades,
                 "wins": stats.wins,

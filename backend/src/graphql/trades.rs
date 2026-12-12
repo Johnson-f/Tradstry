@@ -23,6 +23,7 @@ use crate::trades::{
     measure::money,
     model::{AssetClass, Instrument, Intent, OptionRight, Side, Trade},
     notes::NoteDocument,
+    playbooks::{self, PlaybookChange, PlaybookRef, PlaybookReview},
     read::{self, TradeFilter as Filter, TradeRow, TradeSort as Sort},
     service::{self, AnnotationInput, InstrumentInput, ManualFillInput, OpeningInput, TradeError},
     suggest,
@@ -91,7 +92,11 @@ fn issues(value: &serde_json::Value) -> Vec<TradeIssue> {
 }
 
 #[derive(SimpleObject, Clone)]
+#[graphql(complex)]
 pub struct TradeAnnotation {
+    playbook: Option<PlaybookRef>,
+    #[graphql(skip)]
+    saved_review: Option<PlaybookReview>,
     id: ID,
     trade_id: String,
     notes: Json<serde_json::Value>,
@@ -110,11 +115,32 @@ pub struct TradeAnnotation {
     orphaned: bool,
 }
 
+#[async_graphql::ComplexObject]
+impl TradeAnnotation {
+    async fn playbook_review(&self, ctx: &Context<'_>) -> Result<Option<PlaybookReview>> {
+        if self.playbook.is_none() || self.saved_review.is_some() {
+            return Ok(self.saved_review.clone());
+        }
+        let user = current_user(ctx).await?;
+        let mut conn = ctx
+            .data::<PgPool>()?
+            .acquire()
+            .await
+            .map_err(|e| trade_error(e.into()))?;
+        playbooks::review(&mut conn, user.id, parse_id(&self.id)?, self.version)
+            .await
+            .map(Some)
+            .map_err(trade_error)
+    }
+}
+
 impl From<read::AnnotationRow> for TradeAnnotation {
     fn from(row: read::AnnotationRow) -> Self {
         Self {
             id: ID(row.id.to_string()),
             trade_id: row.trade_id,
+            playbook: row.playbook.map(|p| p.0),
+            saved_review: None,
             notes: Json(row.notes.0),
             edges: row.edges.0,
             entry_tactics: row.entry_tactics.0,
@@ -172,6 +198,8 @@ pub struct TradeSummary {
 fn summary(row: TradeRow, unrealized: &HashMap<String, (Decimal, Decimal)>) -> TradeSummary {
     let annotation = row.annotation_id.map(|id| TradeAnnotation {
         id: ID(id.to_string()),
+        playbook: row.playbook.as_ref().map(|p| p.0.clone()),
+        saved_review: None,
         trade_id: row.id.clone(),
         notes: Json(
             row.notes
@@ -588,6 +616,7 @@ pub struct OpeningPositionInput {
 
 #[derive(InputObject)]
 pub struct TradeAnnotationInput {
+    playbook_change: Option<PlaybookChange>,
     notes: Option<Json<serde_json::Value>>,
     #[graphql(default)]
     edge_ids: Vec<ID>,
@@ -609,6 +638,7 @@ pub struct TradeFilterInput {
     status: Option<String>,
     direction: Option<String>,
     symbol: Option<String>,
+    playbook_id: Option<ID>,
     edge_id: Option<ID>,
     entry_tactic_id: Option<ID>,
     tag_id: Option<ID>,
@@ -704,6 +734,7 @@ impl TradeQuery {
             status: filter.status,
             direction: filter.direction,
             symbol: filter.symbol,
+            playbook_id: filter.playbook_id.as_ref().map(parse_id).transpose()?,
             edge_id: filter.edge_id.as_ref().map(parse_id).transpose()?,
             entry_tactic_id: filter.entry_tactic_id.as_ref().map(parse_id).transpose()?,
             tag_id: filter.tag_id.as_ref().map(parse_id).transpose()?,
@@ -1284,6 +1315,7 @@ impl TradeMutation {
         let (pool, user_id, workspace_id) = context(ctx, &workspace_id).await?;
         let ids = |ids: &[ID]| ids.iter().map(parse_id).collect::<Result<Vec<_>>>();
         let annotation = AnnotationInput {
+            playbook_change: input.playbook_change,
             notes: input
                 .notes
                 .map(|notes| NoteDocument(notes.0))
@@ -1296,7 +1328,7 @@ impl TradeMutation {
             planned_risk: input.planned_risk,
             behavior: input.behavior,
         };
-        let id = service::save_annotation(
+        let (row, review) = service::save_entry(
             &pool,
             ctx.data::<std::path::PathBuf>()?,
             user_id,
@@ -1307,11 +1339,10 @@ impl TradeMutation {
         )
         .await
         .map_err(trade_error)?;
-        read::annotation(&pool, user_id, id)
-            .await
-            .map_err(to_graphql)?
-            .map(TradeAnnotation::from)
-            .ok_or_else(|| coded("Not found", "NOT_FOUND"))
+        Ok(TradeAnnotation {
+            saved_review: review,
+            ..TradeAnnotation::from(row)
+        })
     }
 
     async fn reassign_trade_annotation(

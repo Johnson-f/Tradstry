@@ -87,6 +87,7 @@ async fn main() -> Result<()> {
             info!(url = %format!("{}/mcp", config.mcp_public_url), "MCP server is on");
             Some(McpSettings {
                 public_origin: config.mcp_public_url.clone(),
+                write_clients: config.mcp_write_clients.clone(),
                 issuer: issuer.clone(),
                 verifier: TokenVerifier::stytch(
                     &config.stytch.project_id,
