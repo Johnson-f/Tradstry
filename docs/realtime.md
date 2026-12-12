@@ -15,19 +15,23 @@ Every change a user can see reaches their open apps as it happens, whether it ca
    - After a reconnect it refetches everything, because changes may have been missed.
    - The socket retries forever (backing off to 30 s) and pings every 15 s.
 
+MCP writes use these same transactions. A confirmed plan link and its journal risk copy commit together. Rolled-back previews and receipt replays produce no journal update. The private `mcp_operations` table has no user-visible topic.
+
 ## Topics
 
 | Topic | Written by | Refreshes |
 | --- | --- | --- |
 | `TRADES` | trades, engine state, decisions, manual fills, opening positions, aliases | everything under `['trades']` (lists, detail, statistics, attention, tax) |
-| `JOURNAL` | journal entries | `['trades']` |
-| `LABELS` | journal labels | `['trades']` |
+| `JOURNAL` | journal entries including playbook assignments and answers | `['trades']` including linked trades and playbook statistics |
+| `LABELS` | journal labels and playbook definitions across workspaces | `['trades']` including the playbook library and editor |
 | `PLANS` | trade plans | `['plans']`, `['trades']` |
 | `SETTINGS` | user settings | `['settings']`, `['trades']` |
 | `WORKSPACES` | workspaces (including the calculator rule) | `['workspaces']`, `['planning-rule']`, `['workspace']` |
 | `BROKERAGE` | connections, accounts, sync jobs, activities, orders, holdings | `['brokerage']`, `['workspace']`, `['planning-rule']`, `['workspaces']` |
 
 A new table that users can see needs a row in the migration's trigger list and, if it gets a new topic, a line in `TOPIC_KEYS`.
+
+Every change to a playbook's label links updates its parent in the same transaction. The parent triggers the refresh. A label merge also advances the affected journal entry versions. Notifications carry no rule text or notes.
 
 ## Journal entries
 

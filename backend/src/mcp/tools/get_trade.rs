@@ -1,61 +1,81 @@
-//! `get_trade`: everything about one trade, so an assistant can review it.
-
-use axum::http::request::Parts;
-use rmcp::{
-    ErrorData,
-    handler::server::{tool::Extension, wrapper::Parameters},
-    model::CallToolResult,
-    tool, tool_router,
-};
-use schemars::JsonSchema;
-use serde::Deserialize;
-use serde_json::json;
-use uuid::Uuid;
-
+//! Read the applied copy, even after the reusable template changes.
 use super::{
     TradstryMcp,
-    common::{caller, internal, reads, respond, tool_error, trade_brief, trade_line},
+    common::{internal, page, respond, tool_error, trade_brief, trade_line},
+    get_playbooks::{review_json, text_page},
+    plan_trade::plan_json,
 };
-use crate::trades::{notes, plans, read};
+use crate::{
+    mcp::{McpCaller, operations},
+    trades::{notes, plans, playbooks, read},
+};
+use rmcp::{ErrorData, model::CallToolResult};
+use serde_json::{Value, json};
+use uuid::Uuid;
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct GetTradeArgs {
-    /// The trade's id, from `find_trades` or `review_period`.
-    pub trade_id: String,
-}
-
-#[tool_router(router = get_trade_router, vis = "pub(super)")]
 impl TradstryMcp {
-    /// One trade in full: fills, P&L, risk and R, the journal note as text,
-    /// edges, entry tactics, tags, mistakes, behavior answers and any plan it
-    /// carried out.
-    #[tool(
-        name = "get_trade",
-        meta = reads(),
-        annotations(title = "Get a trade", read_only_hint = true, open_world_hint = false)
-    )]
-    async fn get_trade(
+    pub(super) async fn checklist(
         &self,
-        Parameters(args): Parameters<GetTradeArgs>,
-        Extension(parts): Extension<Parts>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let caller = caller(&parts)?;
-        let rows = read::trades_by_id(
-            &self.pool,
-            caller.user_id,
-            &[args.trade_id.trim().to_owned()],
-        )
-        .await
-        .map_err(internal)?;
-        let Some(row) = rows.into_iter().next() else {
-            return Ok(tool_error(format!(
-                "No trade with id \"{}\". Use find_trades to look it up.",
-                args.trade_id
-            )));
-        };
-        let fills = read::fills(&self.pool, caller.user_id, &row.id)
+        user: Uuid,
+        row: &read::TradeRow,
+        offset: usize,
+    ) -> Result<Value, crate::trades::service::TradeError> {
+        if let (Some(key), Some(v), Some(_)) =
+            (row.annotation_id, row.annotation_version, &row.playbook)
+        {
+            let review = playbooks::review(&mut *self.pool.acquire().await?, user, key, v).await?;
+            return Ok(review_json(&review, offset));
+        }
+        Ok(Value::Null)
+    }
+
+    pub(super) async fn choices(&self, user: Uuid) -> Result<Value, ErrorData> {
+        let books = playbooks::list(&self.pool, user, false)
             .await
             .map_err(internal)?;
+        Ok(
+            json!({"market":["trending","choppy","ranging","volatile"],"playbooks":&books[..books.len().min(20)],"truncated":books.len()>20,"more":"get_playbooks list"}),
+        )
+    }
+
+    pub(super) async fn get_trade(
+        &self,
+        caller: &McpCaller,
+        trade_id: String,
+        offset: usize,
+        cursor: Option<String>,
+        include_choices: bool,
+    ) -> Result<CallToolResult, ErrorData> {
+        let rows = read::trades_by_id(&self.pool, caller.user_id, &[trade_id.trim().to_owned()])
+            .await
+            .map_err(internal)?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(tool_error(format!(
+                "No trade with id \"{}\". Use get_trades search to look it up.",
+                trade_id
+            )));
+        };
+        let mut fills = read::fills(&self.pool, caller.user_id, &row.id)
+            .await
+            .map_err(internal)?;
+        for leg in &row.children {
+            fills.extend(
+                read::fills(&self.pool, caller.user_id, leg)
+                    .await
+                    .map_err(internal)?,
+            );
+        }
+        fills.sort_by_key(|f| f.executed_at);
+        let (range, paging) = match page(
+            caller.user_id,
+            json!(["fills", row.id, super::common::revision(&row)]),
+            cursor.as_deref(),
+            Some(50),
+            fills.len(),
+        ) {
+            Ok(p) => p,
+            Err(e) => return Ok(tool_error(e)),
+        };
         let workspace: Option<String> =
             sqlx::query_scalar("SELECT name FROM workspaces WHERE id = $1 AND user_id = $2")
                 .bind(row.workspace_id)
@@ -63,21 +83,15 @@ impl TradstryMcp {
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(internal)?;
-        let plan_id: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM trade_plans WHERE user_id = $1 AND trade_id = $2")
-                .bind(caller.user_id)
-                .bind(&row.id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(internal)?;
-        let plan = match plan_id {
-            Some(id) => plans::list(&self.pool, caller.user_id, row.workspace_id)
-                .await
-                .map_err(internal)?
-                .into_iter()
-                .find(|plan| plan.id == id),
-            None => None,
-        };
+        let plan = sqlx::query_as::<_, plans::PlanRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM trade_plans WHERE user_id=$1 AND trade_id=$2",
+            plans::COLUMNS
+        )))
+        .bind(caller.user_id)
+        .bind(&row.id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?;
         let note = row
             .notes
             .as_ref()
@@ -92,11 +106,6 @@ impl TradstryMcp {
         summary.push('.');
         if note.is_empty() {
             summary.push_str(" No journal note yet.");
-        } else {
-            summary.push_str(&format!(
-                " Note: {}",
-                note.chars().take(280).collect::<String>()
-            ));
         }
 
         let mut value = trade_brief(&row);
@@ -106,7 +115,17 @@ impl TradstryMcp {
         value["initialStop"] = json!(row.initial_stop);
         value["plannedRisk"] = json!(row.planned_risk);
         value["risk"] = json!(row.risk());
-        value["note"] = json!(note);
+        let (part, next) = text_page(&note, offset);
+        value["note"] = json!(part);
+        value["nextOffset"] = json!(next);
+        value["fillPage"] = paging;
+        value["review"] = match self.checklist(caller.user_id, &row, offset).await {
+            Ok(v) => v,
+            Err(e) => return Ok(operations::failure(e)),
+        };
+        if include_choices {
+            value["choices"] = self.choices(caller.user_id).await?;
+        }
         value["strategy"] = json!(row.strategy_label);
         value["legs"] = json!(row.children);
         value["behavior"] = json!({
@@ -118,7 +137,7 @@ impl TradstryMcp {
             "ruleAdherence": behavior.rule_adherence,
         });
         value["fills"] = json!(
-            fills
+            fills[range]
                 .iter()
                 .map(|fill| json!({
                     "role": fill.role,
@@ -129,15 +148,7 @@ impl TradstryMcp {
                 }))
                 .collect::<Vec<_>>()
         );
-        value["plan"] = json!(plan.map(|plan| json!({
-            "id": plan.id,
-            "entry": plan.entry,
-            "stop": plan.stop,
-            "target": plan.target,
-            "risk": plan.risk,
-            "quantity": plan.quantity,
-            "note": plan.note,
-        })));
+        value["plan"] = json!(plan.map(|p| plan_json(&p, true)));
         Ok(respond(summary, value))
     }
 }

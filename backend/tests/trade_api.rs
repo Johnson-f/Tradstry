@@ -93,6 +93,143 @@ fn fill(side: &str, quantity: &str, price: &str, at: &str) -> Value {
 
 const TRADES: &str = "query T($w: ID!) { trades(workspaceId: $w) { total items { id symbol direction status net fees avgEntry avgExit fillCount annotation { id version notes tags { id name } } rMultiple } } }";
 
+const VOLUME: &str =
+    "query($w: ID!) { tradingVolume(workspaceId: $w) { bought sold total capitalDeployed } }";
+
+#[sqlx::test]
+async fn volume_counts_each_execution_and_only_deploys_the_opening_part_of_a_flip(pool: PgPool) {
+    let me = session("volume");
+    let w = manual_workspace(&pool, &me).await;
+    for (side, quantity, price, at) in [
+        ("BUY", "10", "100", "2026-01-02T15:00:00Z"),
+        ("SELL", "15", "110", "2026-01-02T16:00:00Z"),
+        ("BUY", "2", "90", "2026-01-02T17:00:00Z"),
+    ] {
+        data(
+            &pool,
+            &me,
+            ADD_FILL,
+            json!({"w": w, "input": fill(side, quantity, price, at)}),
+        )
+        .await;
+    }
+    // Ten shares closed, five sold short, two covered. Three are still open.
+    assert_eq!(
+        data(&pool, &me, VOLUME, json!({"w": w})).await["tradingVolume"],
+        json!({"bought":"1180.00","sold":"1650.00","total":"2830.00","capitalDeployed":"1550.00"})
+    );
+}
+
+#[sqlx::test]
+async fn applied_playbook_keeps_its_rules_and_counts_the_trade_once(pool: PgPool) {
+    let me = session("playbook-owner");
+    let w = manual_workspace(&pool, &me).await;
+    let other = manual_workspace(&pool, &session("other")).await;
+    let id = tradstry::db::new_id();
+    let entry = tradstry::db::new_id();
+    let exit = tradstry::db::new_id();
+    let label = data(
+        &pool,
+        &me,
+        r#"mutation { createJournalLabel(kind: EDGE, input:{name:"Volume"}) { id } }"#,
+        json!({}),
+    )
+    .await["createJournalLabel"]["id"]
+        .clone();
+    let mut template = json!({"name":"Breakout","entryRules":[{"id":entry,"text":"Wait for close"}],"exitRules":[{"id":exit,"text":"Trail stop"}],"edgeIds":[label]});
+    let create = "mutation($id:ID!, $input:PlaybookInput!) {createPlaybook(id:$id,input:$input){version edges{id}}}";
+    let args = json!({"id":id,"input":template});
+    let created = data(&pool, &me, create, args.clone()).await;
+    assert_eq!(created["createPlaybook"]["edges"][0]["id"], label);
+    let by_id = "query($id:ID!){playbook(id:$id){name}}";
+    assert_eq!(
+        code(&gql(&pool, &session("other"), by_id, json!({"id":id})).await).as_deref(),
+        Some("NOT_FOUND")
+    );
+    for (side, price, at) in [
+        ("BUY", "100", "2026-01-02T15:00:00Z"),
+        ("SELL", "110", "2026-01-02T16:00:00Z"),
+    ] {
+        data(
+            &pool,
+            &me,
+            ADD_FILL,
+            json!({"w":w,"input":fill(side,"10",price,at)}),
+        )
+        .await;
+    }
+    let trade = data(&pool, &me, TRADES, json!({"w":w})).await["trades"]["items"][0]["id"].clone();
+    let save = "mutation($w:ID!,$t:ID!,$v:Int,$c:PlaybookChange){saveTradeAnnotation(workspaceId:$w,tradeId:$t,expectedVersion:$v,input:{playbookChange:$c}){version edges{id} playbookReview{snapshot{entryRules{text}} overall{followed broken pending}}}}";
+    let apply =
+        json!({"w":w,"t":trade,"c":{"action":"APPLY","id":id,"version":1,"edgeIds":[label]}});
+    let saved = data(&pool, &me, save, apply).await;
+    assert_eq!(saved["saveTradeAnnotation"]["edges"], json!([{"id":label}]));
+    template["entryRules"][0]["text"] = json!("New rule");
+    let update = "mutation($id:ID!, $input:PlaybookInput!) {updatePlaybook(id:$id,expectedVersion:1,input:$input){version}}";
+    data(&pool, &me, update, json!({"id":id,"input":template})).await;
+    assert_eq!(
+        code(&gql(&pool, &me, update, args).await).as_deref(),
+        Some("CONFLICT")
+    );
+    let invalid = json!({"w":w,"t":trade,"v":1,"c":{"action":"ANSWER","id":id,"version":1,
+        "answers":[{"ruleId":id,"state":"BROKEN"}]}});
+    assert_eq!(
+        code(&gql(&pool, &me, save, invalid).await).as_deref(),
+        Some("INVALID_RULE")
+    );
+    let answer = json!({"w":w,"t":trade,"v":1,"c":{"action":"ANSWER","id":id,"version":1,"answers":[{"ruleId":entry,"state":"FOLLOWED"},{"ruleId":exit,"state":"BROKEN"}]}});
+    data(&pool, &me, save, answer).await;
+    let legacy = data(&pool, &me, save, json!({"w":w,"t":trade,"v":2})).await;
+    let review = &legacy["saveTradeAnnotation"]["playbookReview"];
+    assert_eq!(
+        review["snapshot"]["entryRules"][0]["text"],
+        "Wait for close"
+    );
+    assert_eq!(
+        review["overall"],
+        json!({"followed":1,"broken":1,"pending":0})
+    );
+    let report = "query($w:ID!,$id:ID!){playbookStats(workspaceId:$w){net closed overall{followed broken}} trades(workspaceId:$w, filter:{playbookId:$id}){total}}";
+    let vars = json!({"w":w,"id":id});
+    let stats = data(&pool, &me, report, vars.clone()).await;
+    assert_eq!(
+        stats["playbookStats"],
+        json!([{"net":"98.00","closed":1,"overall":{"followed":1,"broken":1}}])
+    );
+    assert_eq!(stats["trades"]["total"], 1);
+    assert!(
+        !gql(&pool, &me, report, json!({"w":other,"id":id}))
+            .await
+            .errors
+            .is_empty()
+    );
+    data(
+        &pool,
+        &me,
+        save,
+        json!({"w":w,"t":trade,"v":3,"c":{"action":"CLEAR","id":id}}),
+    )
+    .await;
+    assert_eq!(
+        data(&pool, &me, report, vars).await["playbookStats"],
+        json!([])
+    );
+    // Both the template and its applied trade reference the same label during account deletion.
+    data(
+        &pool,
+        &me,
+        save,
+        json!({"w":w,"t":trade,"v":4,"c":{"action":"APPLY","id":id,"version":2,"edgeIds":[label]}}),
+    )
+    .await;
+    let owner: uuid::Uuid = sqlx::query_scalar("SELECT user_id FROM playbooks WHERE id=$1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(tradstry::users::delete(&pool, owner).await.unwrap());
+}
+
 #[sqlx::test]
 async fn manual_fills_become_trades_and_can_be_journaled(pool: PgPool) {
     let me = session("user-1");
@@ -461,6 +598,11 @@ async fn opening_positions_fill_in_missing_history(pool: PgPool) {
 
     let tax = data(&pool, &me, "{ taxReport(year: 2026) { year longTerm { gain } shortTerm { gain } rows { term code } } }", json!({})).await;
     assert_eq!(
+        data(&pool, &me, VOLUME, json!({"w": w})).await["tradingVolume"]["total"],
+        "150.00",
+        "the opening balance was not a purchase"
+    );
+    assert_eq!(
         tax["taxReport"]["longTerm"]["gain"], "29.00",
         "held since 2025, net of the sale fee"
     );
@@ -501,6 +643,11 @@ async fn options_carry_their_contract_details(pool: PgPool) {
     let trade = &page["trades"]["items"][0];
     assert_eq!(trade["underlying"], "IONQ");
     assert_eq!(trade["net"], "-79.00");
+    assert_eq!(
+        data(&pool, &me, VOLUME, json!({"w": w})).await["tradingVolume"]["total"],
+        "257.00",
+        "option premiums include the contract multiplier"
+    );
     assert_eq!(
         trade["option"],
         json!({"right": "put", "strike": "37", "multiplier": "100", "expiry": "2026-05-08"})

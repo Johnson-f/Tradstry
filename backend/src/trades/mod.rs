@@ -13,6 +13,7 @@ pub mod normalize;
 pub mod note_images;
 pub mod notes;
 pub mod plans;
+pub mod playbooks;
 pub mod positions;
 pub mod read;
 pub mod rebuild;

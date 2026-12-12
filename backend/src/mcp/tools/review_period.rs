@@ -1,13 +1,7 @@
 //! `review_period`: a ready-made review of a week, month or any period, so an
 //! assistant can coach from one call.
 
-use axum::http::request::Parts;
-use rmcp::{
-    ErrorData,
-    handler::server::{tool::Extension, wrapper::Parameters},
-    model::CallToolResult,
-    tool, tool_router,
-};
+use rmcp::{ErrorData, model::CallToolResult};
 use rust_decimal::Decimal;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -16,8 +10,8 @@ use serde_json::{Value, json};
 use super::{
     TradstryMcp,
     common::{
-        Workspace, caller, capitalize, internal, percent, plural, reads, respond, signed_money,
-        tool_error, trade_brief, trade_line,
+        Workspace, capitalize, internal, percent, plural, respond, signed_money, tool_error,
+        trade_brief, trade_line,
     },
 };
 use crate::{
@@ -30,6 +24,7 @@ use crate::{
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewArgs {
     /// The window to review: today, 1w, 1m, 3m, 6m, ytd, 1y or all. Defaults to 1w.
     #[serde(default = "week")]
@@ -86,39 +81,31 @@ impl TradstryMcp {
         &self,
         user_id: uuid::Uuid,
         workspace: Option<&Workspace>,
-        period: Period,
+        window: crate::mcp::period::Window,
     ) -> Result<Vec<TradeRow>, ErrorData> {
         sqlx::query_as::<_, TradeRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {TRADE_COLUMNS} WHERE t.user_id = $1 AND ($2::uuid IS NULL OR t.workspace_id = $2)
                AND t.status = 'closed' AND t.parent_id IS NULL AND NOT t.non_economic AND t.net IS NOT NULL
                AND ($3::timestamptz IS NULL OR t.closed_at >= $3)
-             ORDER BY t.closed_at"
+               AND ($4::timestamptz IS NULL OR t.closed_at < $4)
+             ORDER BY t.closed_at,t.id"
         )))
         .bind(user_id)
         .bind(workspace.map(|w| w.id))
-        .bind(period.start(chrono::Utc::now()))
+        .bind(window.from).bind(window.to)
         .fetch_all(&self.pool)
         .await
         .map_err(internal)
     }
 }
 
-#[tool_router(router = review_period_router, vis = "pub(super)")]
 impl TradstryMcp {
-    /// A complete review of a period: headline results, best and worst trades,
-    /// the biggest leaks and strengths, what mistakes cost, behavior patterns,
-    /// and which trades still need journaling. Start here for "review my week".
-    #[tool(
-        name = "review_period",
-        meta = reads(),
-        annotations(title = "Review a period", read_only_hint = true, open_world_hint = false)
-    )]
-    async fn review_period(
+    pub(super) async fn review_period(
         &self,
-        Parameters(args): Parameters<ReviewArgs>,
-        Extension(parts): Extension<Parts>,
+        caller: &crate::mcp::McpCaller,
+        args: ReviewArgs,
     ) -> Result<CallToolResult, ErrorData> {
-        let caller = caller(&parts)?;
+        let window = args.period.window();
         let workspace = match self
             .workspace(caller.user_id, args.workspace.as_deref())
             .await?
@@ -127,22 +114,33 @@ impl TradstryMcp {
             Err(message) => return Ok(tool_error(message)),
         };
         let stats = self
-            .stats(caller.user_id, workspace.as_ref(), args.period)
+            .stats(caller.user_id, workspace.as_ref(), window)
             .await?;
         let scope = workspace
             .as_ref()
             .map_or("every workspace".to_owned(), |w| w.name.clone());
-        if stats.trades == 0 {
-            return Ok(respond(
-                format!(
-                    "No closed trades in the {} across {scope}, so there's nothing to review yet.",
-                    args.period.phrase()
-                ),
-                json!({ "period": args.period.phrase(), "trades": 0 }),
-            ));
-        }
+        let scope_id = workspace.as_ref().map(|w| w.id);
+        let coverage = crate::analytics::playbook_report(
+            &self.pool,
+            caller.user_id,
+            scope_id,
+            window.from,
+            window.to,
+        )
+        .await
+        .map_err(internal)?
+        .coverage();
+        let volume = crate::analytics::volume_in(
+            &self.pool,
+            caller.user_id,
+            scope_id,
+            window.from,
+            window.to,
+        )
+        .await
+        .map_err(internal)?;
         let trades = self
-            .closed_trades(caller.user_id, workspace.as_ref(), args.period)
+            .closed_trades(caller.user_id, workspace.as_ref(), window)
             .await?;
         let mut by_net: Vec<&TradeRow> = trades.iter().collect();
         by_net.sort_by_key(|t| std::cmp::Reverse(t.net));
@@ -304,7 +302,7 @@ impl TradstryMcp {
         Ok(respond(
             lines.join("\n"),
             json!({
-                "period": args.period.phrase(),
+                "period": args.period.phrase(),"from":window.from,"toExclusive":window.to,"workspaceId":scope_id,"reviewCoverage":coverage,"volume":volume,
                 "workspace": workspace.as_ref().map(|w| &w.name),
                 "trades": stats.trades,
                 "net": stats.net,

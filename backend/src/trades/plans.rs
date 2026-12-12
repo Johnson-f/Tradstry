@@ -285,7 +285,7 @@ impl PlanRow {
     }
 }
 
-const COLUMNS: &str =
+pub(crate) const COLUMNS: &str =
     "id, workspace_id, asset_class, symbol, direction, entry, stop, target, risk, quantity,
     tranches, round_up, note, status, trade_id, created_at, updated_at";
 
@@ -302,7 +302,11 @@ pub async fn list(pool: &PgPool, user_id: Uuid, workspace_id: Uuid) -> Result<Ve
     .await?)
 }
 
-async fn locked(tx: &mut Transaction<'_, Postgres>, user_id: Uuid, id: Uuid) -> Result<PlanRow> {
+pub(crate) async fn locked(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<PlanRow> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM trade_plans WHERE id = $1 AND user_id = $2 FOR UPDATE"
     )))
@@ -344,6 +348,18 @@ pub async fn create(
     input: &PlanInput,
 ) -> Result<PlanRow> {
     owns_workspace(pool, user_id, workspace_id).await?;
+    let mut tx = pool.begin().await?;
+    let saved = create_in(&mut tx, user_id, workspace_id, input).await?;
+    tx.commit().await?;
+    Ok(saved)
+}
+
+pub(crate) async fn create_in(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    workspace_id: Uuid,
+    input: &PlanInput,
+) -> Result<PlanRow> {
     let (symbol, sizing) = validate(input)?;
     let id = new_id();
     sqlx::query(
@@ -365,9 +381,9 @@ pub async fn create(
     .bind(stored_tranches(&sizing))
     .bind(input.round_up)
     .bind(input.note.trim())
-    .execute(pool)
+    .execute(&mut **tx)
     .await?;
-    fetch(pool, user_id, id).await
+    locked(tx, user_id, id).await
 }
 
 /// Changes a plan that is not linked; unlink it first to change one that is.
@@ -445,7 +461,18 @@ pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<()> {
 /// trade carries at most one plan.
 pub async fn link(pool: &PgPool, user_id: Uuid, id: Uuid, trade_id: &str) -> Result<PlanRow> {
     let mut tx = pool.begin().await?;
-    let plan = locked(&mut tx, user_id, id).await?;
+    let saved = link_in(&mut tx, user_id, id, trade_id).await?;
+    tx.commit().await?;
+    Ok(saved)
+}
+
+pub(crate) async fn link_in(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    id: Uuid,
+    trade_id: &str,
+) -> Result<PlanRow> {
+    let plan = locked(tx, user_id, id).await?;
     if plan.status() == PlanStatus::Linked {
         return invalid("PLAN_LINKED", "This plan is already linked to a trade");
     }
@@ -455,7 +482,7 @@ pub async fn link(pool: &PgPool, user_id: Uuid, id: Uuid, trade_id: &str) -> Res
     .bind(user_id)
     .bind(plan.workspace_id)
     .bind(trade_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     match top_level {
         None => return Err(TradeError::NotFound),
@@ -467,14 +494,14 @@ pub async fn link(pool: &PgPool, user_id: Uuid, id: Uuid, trade_id: &str) -> Res
         }
         Some(true) => {}
     }
-    let anchor = anchor_fill(pool, user_id, plan.workspace_id, trade_id).await?;
+    let anchor = anchor_fill(tx, user_id, plan.workspace_id, trade_id).await?;
     sqlx::query(
         "UPDATE trade_plans SET status = 'linked', trade_id = $2, anchor_fill_key = $3, updated_at = now() WHERE id = $1",
     )
     .bind(id)
     .bind(trade_id)
     .bind(anchor)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .map_err(|error| match error {
         sqlx::Error::Database(db) if db.is_unique_violation() => {
@@ -482,8 +509,7 @@ pub async fn link(pool: &PgPool, user_id: Uuid, id: Uuid, trade_id: &str) -> Res
         }
         other => other.into(),
     })?;
-    tx.commit().await?;
-    fetch(pool, user_id, id).await
+    locked(tx, user_id, id).await
 }
 
 /// Reopens a linked plan. Anything it filled in on the trade stays there.
@@ -542,13 +568,21 @@ type RuleRow = (
 );
 
 pub async fn rule(pool: &PgPool, user_id: Uuid, workspace_id: Uuid) -> Result<PlanningRule> {
+    rule_in(&mut *pool.acquire().await?, user_id, workspace_id).await
+}
+
+pub(crate) async fn rule_in(
+    conn: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    workspace_id: Uuid,
+) -> Result<PlanningRule> {
     let row: Option<RuleRow> = sqlx::query_as(
         "SELECT planning_balance, planning_risk_percent, max_stop_percent, brokerage_account_id
          FROM workspaces WHERE id = $1 AND user_id = $2",
     )
     .bind(workspace_id)
     .bind(user_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     let (manual, risk_percent, max_stop_percent, account) = row.ok_or(TradeError::NotFound)?;
     let mut rule = PlanningRule {
@@ -566,7 +600,7 @@ pub async fn rule(pool: &PgPool, user_id: Uuid, workspace_id: Uuid) -> Result<Pl
              WHERE account_id = $1 ORDER BY captured_at DESC LIMIT 1",
         )
         .bind(account)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await?;
         if let Some((captured_at, positions, balances)) = snapshot
             && let Some(amount) = account_value(&positions, &balances)

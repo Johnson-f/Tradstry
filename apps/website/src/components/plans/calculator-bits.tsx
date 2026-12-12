@@ -114,15 +114,6 @@ export function Notice({ children }: { children: React.ReactNode }) {
   )
 }
 
-export function Metric({ label, value }: { label: string; value: React.ReactNode }) {
-  return (
-    <div className="min-w-0">
-      <p className="text-[0.625rem] tracking-[0.06em] text-muted-foreground uppercase">{label}</p>
-      <p className="mt-0.5 truncate text-xs font-medium tabular-nums">{value}</p>
-    </div>
-  )
-}
-
 /** A tab with nothing to show yet: what it holds, and the one step that fills it. */
 export function TabEmpty({
   icon,

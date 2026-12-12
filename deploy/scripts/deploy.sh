@@ -13,6 +13,8 @@ IMAGE_TAG="${2:-}"
 LOCK_FILE="${DEPLOY_DIR}/.deploy.lock"
 DEPLOY_ENV="${DEPLOY_DIR}/deploy/deploy.env"
 PREVIOUS_ENV="${DEPLOY_DIR}/deploy/deploy.env.previous"
+RECOVERY_TAG=""
+MIGRATIONS_STARTED=false
 
 REGISTRY_USER=""
 REGISTRY_TOKEN=""
@@ -40,7 +42,7 @@ prune_old_images() {
   local keep_previous="$1" repo tag
   repo="$(compose config --images | grep ":${IMAGE_TAG}\$" | sed 's/:[^:]*$//')"
   docker image ls "${repo}" --format '{{.Tag}}' | while read -r tag; do
-    if [[ "${tag}" == "${IMAGE_TAG}" || "${tag}" == "${keep_previous}" || "${tag}" == "<none>" ]]; then
+    if [[ "${tag}" == "${IMAGE_TAG}" || "${tag}" == "${keep_previous}" || "${tag}" == "${RECOVERY_TAG}" || "${tag}" == "<none>" ]]; then
       continue
     fi
     docker image rm "${repo}:${tag}" >/dev/null 2>&1 || echo "Kept ${repo}:${tag}; it is still in use."
@@ -95,8 +97,15 @@ rollback() {
   echo "Deployment failed; restoring ${PREVIOUS_COMMIT} with ${PREVIOUS_TAG}..." >&2
   git checkout --quiet --detach "${PREVIOUS_COMMIT}" || true
   cp "${PREVIOUS_ENV}" "${DEPLOY_ENV}" || true
-  compose up -d --remove-orphans --wait --wait-timeout 180 || true
+  if [[ "${MIGRATIONS_STARTED}" == true && -n "${RECOVERY_TAG}" ]]; then
+    sed "s/^DEPLOY_TAG=.*/DEPLOY_TAG=${RECOVERY_TAG}/" "${PREVIOUS_ENV}" > "${DEPLOY_ENV}"
+  fi
+  if ! compose up -d --remove-orphans --wait --wait-timeout 180; then
+    echo "Recovery failed. Inspect services before accepting traffic." >&2
+    exit "${status}"
+  fi
   compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile || true
+  compose exec -T backend /tradstry healthcheck || echo "Recovery health check failed." >&2
   exit "${status}"
 }
 trap rollback ERR
@@ -113,7 +122,28 @@ if [[ -n "${REGISTRY_TOKEN}" ]]; then
 fi
 compose pull backend
 
+if [[ -n "${PREVIOUS_TAG}" ]] && ! git diff --quiet "${PREVIOUS_COMMIT}" "${COMMIT_SHA}" -- backend/migrations; then
+  expected_base="$(cat deploy/recovery-base)"
+  if [[ "${expected_base}" != "${PREVIOUS_COMMIT}" ]]; then
+    echo "Recovery source differs from the running release. Build and verify its recovery image first." >&2
+    false
+  fi
+  RECOVERY_TAG="recovery-${COMMIT_SHA}"
+  recovery_image="ghcr.io/johnson-f/tradstry-backend:${RECOVERY_TAG}"
+  docker pull "${recovery_image}"
+  [[ "$(docker inspect --format '{{index .Config.Labels "io.tradstry.recovery-base"}}' "${recovery_image}")" == "${PREVIOUS_COMMIT}" ]]
+  [[ "$(docker inspect --format '{{index .Config.Labels "io.tradstry.recovery-for"}}' "${recovery_image}")" == "${COMMIT_SHA}" ]]
+
+  mkdir -p "${DEPLOY_DIR}/backups"
+  backup="${DEPLOY_DIR}/backups/pre-${COMMIT_SHA}.dump"
+  echo "Saving the database before migration..."
+  compose exec -T postgres pg_dump -U tradstry -d tradstry --format=custom > "${backup}.tmp"
+  compose exec -T postgres pg_restore --list < "${backup}.tmp" >/dev/null
+  mv "${backup}.tmp" "${backup}"
+fi
+
 echo "Starting services..."
+MIGRATIONS_STARTED=true
 compose up -d --remove-orphans --wait --wait-timeout 180
 
 echo "Reloading Caddy..."

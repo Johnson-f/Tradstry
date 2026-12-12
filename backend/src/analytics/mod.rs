@@ -8,13 +8,17 @@ mod breakdowns;
 mod common;
 mod load;
 mod model;
+mod playbooks;
+pub(crate) use load::volume_in;
+pub(crate) use playbooks::{Adherence, Metric, playbook_report};
+pub use playbooks::{PlaybookStats, playbook_stats};
 mod risk;
 #[cfg(test)]
 mod tests;
 
 use rust_decimal::Decimal;
 
-pub use load::stats;
+pub use load::{TradingVolume, stats, trading_volume};
 pub use model::{
     BehaviorStats, Bucket, DayLoad, EdgeTacticCell, EquityPoint, MistakeCost, Outcome, PlanStats,
     StatTrade, Stats,
@@ -29,6 +33,16 @@ fn average_return(trades: &[&StatTrade]) -> Option<Decimal> {
     ratio(returns.iter().copied().sum(), Decimal::from(returns.len())).map(money)
 }
 
+fn outcome(net: Decimal, band: Decimal) -> Outcome {
+    if net > band {
+        Outcome::Win
+    } else if net < -band {
+        Outcome::Loss
+    } else {
+        Outcome::Even
+    }
+}
+
 pub fn compute(trades: Vec<StatTrade>) -> Stats {
     compute_with(trades, Decimal::ZERO)
 }
@@ -39,13 +53,7 @@ pub fn compute(trades: Vec<StatTrade>) -> Stats {
 pub fn compute_with(mut trades: Vec<StatTrade>, breakeven_band: Decimal) -> Stats {
     trades.sort_by_key(|t| t.closed_at);
     for trade in &mut trades {
-        trade.outcome = if trade.net > breakeven_band {
-            Outcome::Win
-        } else if trade.net < -breakeven_band {
-            Outcome::Loss
-        } else {
-            Outcome::Even
-        };
+        trade.outcome = outcome(trade.net, breakeven_band);
     }
     let wins: Vec<&StatTrade> = trades.iter().filter(|t| is_win(t)).collect();
     let losses: Vec<&StatTrade> = trades.iter().filter(|t| is_loss(t)).collect();

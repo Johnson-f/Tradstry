@@ -6,6 +6,7 @@ mod errors;
 mod journal;
 mod me;
 mod plans;
+mod playbooks;
 mod routes;
 mod settings;
 mod trades;
@@ -34,6 +35,7 @@ pub struct Query(
     analytics::AnalyticsQuery,
     settings::SettingsQuery,
     plans::PlanQuery,
+    playbooks::PlaybookQuery,
 );
 
 #[derive(MergedObject, Default)]
@@ -46,6 +48,7 @@ pub struct Mutation(
     journal::JournalMutation,
     settings::SettingsMutation,
     plans::PlanMutation,
+    playbooks::PlaybookMutation,
 );
 
 #[derive(MergedSubscription, Default)]

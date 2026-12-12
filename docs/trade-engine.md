@@ -81,15 +81,25 @@ Annotations are keyed by trade ID, plus an anchor fill. After a rebuild, an anno
 - **tag:** context worth comparing;
 - **mistake:** what went wrong in execution.
 
-The setup a trade follows, with its rules, is a separate future feature (a playbook), not a label.
+**Playbooks.** A user can reuse a setup across workspaces. Each playbook has a name, optional edges and entry tactics, ordered entry and exit rules and rich-text guidance. At least one rule is required. Use Settings → Labels to manage the shared label catalog. Archive a playbook to stop offering it for new reviews. Restore it to make it available again.
+
+Choose one optional playbook in Journal → Trade Detail → Labels. Applying it saves a copy of the current rules, name, notes and defaults on the annotation. It adds the active defaults once, keeping existing labels. Later changes to the template leave the review intact. Replacing or removing a playbook discards the old answers after confirmation and keeps the trade's own labels and notes. The separate position plan and risk fields stay linked as before. The exported playbook name and version are the ones applied.
+
+In Review, each rule can be followed, broken, not applicable or unanswered. A section with unanswered rules stays pending. A finished section scores followed divided by followed plus broken. A section with no applicable answers has no score. The overall score combines both sections only once they are complete. Four of four entry rules and one of three exit rules give five of seven overall. Market is the only built-in question in Review. Existing manual ratings and other saved behavior answers are preserved when the market or checklist changes.
+
+The Playbooks library groups results by playbook ID across versions within the selected workspace. Linked trades include open and incomplete top-level trades. Results use the same eligible closed trades and breakeven setting as Analytics. Each discipline rate pools applicable rules across completed reviews for that measure and shows the number of contributing trades. Reassignment moves the result once. Removing a playbook leaves Journal totals unchanged.
+
+`saveTradeAnnotation` accepts an optional `playbookChange`. Omission preserves the assignment. `APPLY` checks the previewed version and active defaults, `ANSWER` replaces the set of answered rules on the saved version, and `CLEAR` detaches that playbook. The entry version guards all three. The annotation follows the anchor fill through rebuilds, including orphan recovery.
+
+MCP `journal_trade` merges explicit answers with the saved checklist under the journal lock. First assignment and answers advance the entry once. The website continues to submit its full draft. A plan link from `save_plan` commits together with its risk copy and receipt.
 
 The rules for labels:
 
 - **Names:** unique per kind among active labels, ignoring case and extra spaces.
 - **Kinds:** a composite foreign key on `(id, kind)` stops a label being linked as the wrong kind.
 - **Archiving:** hides a label from pickers, but entries that already carry it keep it.
-- **Deleting:** only allowed for a label no entry uses (`LABEL_IN_USE` otherwise).
-- **Merging:** moves every use of one label onto another of the same kind, then deletes the first.
+- **Deleting:** only allowed for a label no entry or playbook uses (`LABEL_IN_USE` otherwise).
+- **Merging:** moves live trade and template links onto another label of the same kind, then deletes the first. Historical playbook copies keep the original text.
 
 Labels hang off the annotation, so they follow it through rebuilds.
 
@@ -135,6 +145,8 @@ Statistics live in their own backend module, `backend/src/analytics/`, and are s
 - **After a win or a loss** looks at the last trade that closed earlier the same day, before this one opened.
 - **Position size** is what the entries cost; trades with an unknown cost are grouped as "Unknown".
 - **R ranges** include their lower bound, and trades without a risk are left out.
+
+**Total volume traded.** The Journal's `tradingVolume` query sums the dollar value of executed buys and sells in the workspace, including open positions and partial fills, before fees. Each execution contributes quantity × price × instrument multiplier. A strategy contributes through its legs. A reversal contributes its closing and opening portions once each. Capital deployed counts only openings and additions, including shorts. It measures cumulative entry value, so repeatedly using the same capital counts each time. Opening balances, transfers, splits, dividends and synthetic fills are excluded.
 
 ## Wash sales and tax lots
 

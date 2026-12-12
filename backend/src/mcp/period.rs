@@ -6,7 +6,7 @@ use chrono_tz::America::New_York;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize, JsonSchema)]
 pub enum Period {
     #[serde(rename = "today")]
     Today,
@@ -27,7 +27,28 @@ pub enum Period {
     All,
 }
 
+#[derive(Clone, Copy)]
+pub struct Window {
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+}
 impl Period {
+    pub fn window(self) -> Window {
+        let now = Utc::now();
+        let tomorrow = now
+            .with_timezone(&New_York)
+            .date_naive()
+            .succ_opt()
+            .unwrap();
+        let to = New_York
+            .from_local_datetime(&tomorrow.and_hms_opt(0, 0, 0).unwrap())
+            .earliest()
+            .map(|v| v.with_timezone(&Utc));
+        Window {
+            from: self.start(now),
+            to,
+        }
+    }
     /// How the dashboard names it, e.g. "past month".
     pub fn phrase(self) -> &'static str {
         match self {

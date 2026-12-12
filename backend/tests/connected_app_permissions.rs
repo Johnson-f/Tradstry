@@ -5,6 +5,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -52,6 +53,73 @@ const RENAME: &str =
     "mutation Rename($id: ID!) { renameWorkspace(id: $id, name: \"Renamed\") { id name } }";
 const DELETE: &str = "mutation Delete($id: ID!) { deleteWorkspace(id: $id) }";
 const WORKSPACES: &str = "{ workspaces { id name } }";
+
+#[sqlx::test]
+async fn journal_reads_require_scope_on_http_and_subscriptions(pool: PgPool) {
+    let router = app(pool.clone(), None);
+    let website = test_jwt::session_token("user-1", "ada@example.com", "Ada");
+    let workspace =
+        data(graphql(&router, &website, CREATE, json!({})).await)["createWorkspace"]["id"].clone();
+    let book_id = tradstry::db::new_id();
+    data(graphql(
+        &router, &website,
+        "mutation($id:ID!,$r:ID!){createPlaybook(id:$id,input:{name:\"Private setup\",entryRules:[{id:$r,text:\"Private rule\"}]}){id}}",
+        json!({"id":book_id,"r":tradstry::db::new_id()}),
+    ).await);
+    let query = "query($w:ID!,$p:ID!){me{id} playbooks{name} playbook(id:$p){entryRules{text}} tradingVolume(workspaceId:$w){total} playbookStats(workspaceId:$w){closed}}";
+    let identity = test_jwt::connected_app_token("user-1", "openid");
+    let denied = graphql(
+        &router,
+        &identity,
+        query,
+        json!({"w":workspace,"p":book_id}),
+    )
+    .await;
+    assert_eq!(
+        denied["errors"][0]["extensions"]["code"], "INSUFFICIENT_SCOPE",
+        "{denied}"
+    );
+    assert!(denied["data"]["me"]["id"].is_string(), "{denied}");
+    for field in ["playbooks", "playbook", "tradingVolume", "playbookStats"] {
+        assert!(denied["data"][field].is_null(), "{denied}");
+        assert!(
+            denied["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|error| error["path"][0] == field
+                    && error["extensions"]["code"] == "INSUFFICIENT_SCOPE"),
+            "{denied}"
+        );
+    }
+    let reader = test_jwt::connected_app_token("user-1", "openid tradstry:read");
+    let allowed = data(graphql(&router, &reader, query, json!({"w":workspace,"p":book_id})).await);
+    assert_eq!(allowed["playbook"]["entryRules"][0]["text"], "Private rule");
+    assert_eq!(allowed["tradingVolume"]["total"], "0.00");
+
+    let services = app::test_services(pool.clone());
+    let schema =
+        tradstry::graphql::build_schema(pool, services.stytch, None, services.note_images_dir);
+    let claims = test_jwt::connected_app_verifier()
+        .verify(&identity)
+        .await
+        .unwrap();
+    let mut response = schema
+        .execute_stream(async_graphql::Request::new("subscription{changes{topic}}").data(claims));
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), response.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first.errors[0]
+            .extensions
+            .as_ref()
+            .unwrap()
+            .get("code")
+            .unwrap(),
+        &async_graphql::Value::from("INSUFFICIENT_SCOPE")
+    );
+}
 
 #[sqlx::test]
 async fn connected_apps_cannot_change_workspaces_even_with_write_permission(pool: PgPool) {
@@ -198,7 +266,15 @@ async fn connected_apps_cannot_change_brokerage_state_even_through_queries(pool:
                 "scope={scope}, query={query}, response={response}"
             );
         }
-        assert_eq!(data(graphql(&app, &token, read, json!({})).await), before);
+        let response = graphql(&app, &token, read, json!({})).await;
+        if scope == "openid" {
+            assert_eq!(
+                response["errors"][0]["extensions"]["code"],
+                "INSUFFICIENT_SCOPE"
+            );
+        } else {
+            assert_eq!(data(response), before);
+        }
     }
     assert_eq!(
         snaptrade.requests().len(),

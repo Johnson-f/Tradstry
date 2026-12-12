@@ -1,4 +1,4 @@
-//! The position inputs `size_position` and `save_plan` share, and how they
+//! The position inputs `plan_trade` and `save_plan` share, and how they
 //! become a sized plan using the workspace's calculator rule.
 
 use rmcp::ErrorData;
@@ -20,14 +20,14 @@ use crate::{
     users::settings,
 };
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     Long,
     Short,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Asset {
     #[default]
@@ -36,14 +36,16 @@ pub enum Asset {
     Option,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EntryArg {
     /// Share of the risk this entry takes, in percent. All entries add up to 100.
     pub percent: f64,
     pub price: f64,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, serde::Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PlanArgs {
     pub symbol: String,
     pub side: Side,
@@ -85,6 +87,9 @@ pub(super) fn trade_error(error: TradeError) -> Result<String, ErrorData> {
 pub(super) struct Prepared {
     pub input: PlanInput,
     pub balance: Option<Decimal>,
+    pub source: Option<&'static str>,
+    pub as_of: Option<chrono::DateTime<chrono::Utc>>,
+    pub workspace_id: Uuid,
     pub max_stop_percent: Option<Decimal>,
     pub risk_source: String,
 }
@@ -92,13 +97,18 @@ pub(super) struct Prepared {
 impl TradstryMcp {
     /// The plan the arguments describe, or a message saying what to fix.
     pub(super) async fn prepare_plan(
-        &self,
+        conn: &mut sqlx::PgConnection,
         user_id: Uuid,
         workspace: &Workspace,
         args: &PlanArgs,
         note: String,
     ) -> Result<Result<Prepared, String>, ErrorData> {
-        let rule = match plans::rule(&self.pool, user_id, workspace.id).await {
+        if args.entry.is_some() && args.entries.is_some()
+            || args.risk_dollars.is_some() && args.risk_percent.is_some()
+        {
+            return Ok(Err("Choose one entry method and one risk source.".into()));
+        }
+        let rule = match plans::rule_in(conn, user_id, workspace.id).await {
             Ok(rule) => rule,
             Err(error) => return trade_error(error).map(Err),
         };
@@ -133,8 +143,11 @@ impl TradstryMcp {
             }
         };
         let percent_of_balance = |percent: Decimal| -> Result<Decimal, String> {
+            if percent <= Decimal::ZERO || percent > Decimal::ONE_HUNDRED {
+                return Err("Risk percent must be above zero and at most 100.".into());
+            }
             rule.balance
-                .map(|balance| (balance * percent / Decimal::ONE_HUNDRED).round_dp(2))
+                .map(|balance| (balance * (percent / Decimal::ONE_HUNDRED)).round_dp(2))
                 .ok_or_else(|| {
                     "There's no account balance for this workspace, so risk a dollar amount instead.".to_owned()
                 })
@@ -160,7 +173,7 @@ impl TradstryMcp {
                 Err(message) => return Ok(Err(message)),
             }
         } else {
-            match settings::get(&self.pool, user_id)
+            match settings::get(&mut *conn, user_id)
                 .await
                 .map_err(internal)?
                 .default_risk
@@ -201,10 +214,20 @@ impl TradstryMcp {
                 note,
             },
             balance: rule.balance,
+            workspace_id: workspace.id,
+            source: balance_source(rule.source),
+            as_of: rule.as_of,
             max_stop_percent: rule.max_stop_percent,
             risk_source,
         }))
     }
+}
+
+pub(super) fn balance_source(source: Option<plans::BalanceSource>) -> Option<&'static str> {
+    source.map(|s| match s {
+        plans::BalanceSource::Manual => "manual",
+        plans::BalanceSource::Brokerage => "brokerage",
+    })
 }
 
 /// The size, cost and warnings for a sized plan.
@@ -259,7 +282,9 @@ pub(super) fn sizing_json(prepared: &Prepared, sizing: &Sizing) -> (String, Valu
         summary.push(' ');
         summary.push_str(warning);
     }
-    let value = json!({
+    let mut value = json!({
+        "workspaceId":prepared.workspace_id,"balance":prepared.balance,"balanceSource":prepared.source,"balanceAsOf":prepared.as_of,
+        "maxStopPercent":prepared.max_stop_percent,"roundUp":input.round_up,"side":match input.direction{PlanDirection::Long=>"long",PlanDirection::Short=>"short"},
         "symbol": input.symbol,
         "quantity": sizing.quantity,
         "unit": unit,
@@ -278,5 +303,6 @@ pub(super) fn sizing_json(prepared: &Prepared, sizing: &Sizing) -> (String, Valu
         })).collect::<Vec<_>>(),
         "warnings": warnings,
     });
+    value["calculationFingerprint"] = json!(crate::mcp::operations::hash(&value));
     (summary, value)
 }

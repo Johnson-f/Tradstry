@@ -135,7 +135,10 @@ impl Dimension {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AnalyzeArgs {
+    limit: Option<u32>,
+    cursor: Option<String>,
     /// What to group closed trades by.
     pub dimension: Dimension,
     /// The window of closed trades: today, 1w, 1m, 3m, 6m, ytd, 1y or all. Defaults to 1m.
@@ -143,6 +146,29 @@ pub struct AnalyzeArgs {
     pub period: Period,
     /// A workspace name or ID. Leave it out to include every workspace.
     pub workspace: Option<String>,
+}
+
+use super::{
+    common::{internal, page},
+    review_period::ReviewArgs,
+};
+use crate::analytics::{Adherence, Metric};
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("type" = "object"))]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum Query {
+    Breakdown(AnalyzeArgs),
+    PeriodReview(ReviewArgs),
+    Playbooks {
+        workspace: Option<String>,
+        period: Option<Period>,
+        playbook_id: Option<String>,
+        adherence: Option<Adherence>,
+        rank_by: Option<Metric>,
+        limit: Option<u32>,
+        cursor: Option<String>,
+    },
 }
 
 fn bucket_json(bucket: &Bucket) -> Value {
@@ -187,6 +213,7 @@ fn best_and_worst(buckets: &[Bucket]) -> (Option<&Bucket>, Option<&Bucket>) {
 
 #[tool_router(router = analyze_router, vis = "pub(super)")]
 impl TradstryMcp {
+    /// Use period_review for weekly reviews, playbooks for strategy comparisons (all_followed excludes pending and all-skipped), or breakdown for dimensions. Return sample sizes. Never infer causation.
     /// Closed-trade results grouped by one dimension (edge, entry tactic,
     /// mistake, session, weekday, hold time, conviction, plan and more), with
     /// trades, win rate, net P&L and expectancy in dollars and R per group.
@@ -198,10 +225,102 @@ impl TradstryMcp {
     )]
     async fn analyze(
         &self,
-        Parameters(args): Parameters<AnalyzeArgs>,
+        Parameters(args): Parameters<Query>,
         Extension(parts): Extension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
         let caller = caller(&parts)?;
+        let args = match args {
+            Query::PeriodReview(r) => return self.review_period(caller, r).await,
+            Query::Breakdown(a) => a,
+            Query::Playbooks {
+                workspace,
+                period,
+                playbook_id,
+                adherence,
+                rank_by,
+                limit,
+                cursor,
+            } => {
+                let user = caller.user_id;
+                let workspace = match self.workspace(user, workspace.as_deref()).await? {
+                    Ok(w) => w,
+                    Err(e) => {
+                        return Ok(super::common::ask(
+                            "workspace",
+                            e,
+                            json!(self.workspaces(user).await?),
+                        ));
+                    }
+                };
+                let w = workspace.as_ref().map(|w| w.id);
+                let period = period.unwrap_or(Period::All);
+                let window = period.window();
+                let report =
+                    crate::analytics::playbook_report(&self.pool, user, w, window.from, window.to)
+                        .await
+                        .map_err(internal)?;
+                let volume =
+                    crate::analytics::volume_in(&self.pool, user, w, window.from, window.to)
+                        .await
+                        .map_err(internal)?;
+                let mut books = report
+                    .groups
+                    .values()
+                    .filter(|g| {
+                        playbook_id
+                            .as_ref()
+                            .is_none_or(|s| g.playbook_id.to_string() == *s)
+                            && g.selected(adherence).closed > 0
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(m) = rank_by {
+                    books.sort_by_key(|b| std::cmp::Reverse(b.selected(adherence).metric(m)));
+                }
+                let filters = json!([
+                    "playbooks",
+                    w,
+                    window.from,
+                    window.to,
+                    playbook_id,
+                    adherence,
+                    rank_by
+                ]);
+                let (range, mut data) =
+                    match page(user, filters, cursor.as_deref(), limit, books.len()) {
+                        Ok(v) => v,
+                        Err(e) => return Ok(tool_error(e)),
+                    };
+                data["playbooks"] = json!(
+                    books[range]
+                        .iter()
+                        .map(|b| {
+                            let mut v = json!(b);
+                            v["selected"] = json!(b.selected(adherence));
+                            v
+                        })
+                        .collect::<Vec<_>>()
+                );
+                data["workspaceId"] = json!(w);
+                data["period"] = json!(period.phrase());
+                data["from"] = json!(window.from);
+                data["toExclusive"] = json!(window.to);
+                data["reviewCoverage"] = report.coverage();
+                data["unassigned"] = json!(report.unassigned);
+                data["volume"] = json!(volume);
+                data["adherenceFilter"] = json!(adherence);
+                data["warnings"] = json!([
+                    "Coverage and execution volume cover the whole period. Rule counts overlap. Associations do not establish causation."
+                ]);
+                return Ok(respond(
+                    format!(
+                        "{} matching playbooks. Compare selected results and sample sizes.",
+                        books.len()
+                    ),
+                    data,
+                ));
+            }
+        };
+        let window = args.period.window();
         let workspace = match self
             .workspace(caller.user_id, args.workspace.as_deref())
             .await?
@@ -210,7 +329,7 @@ impl TradstryMcp {
             Err(message) => return Ok(tool_error(message)),
         };
         let stats = self
-            .stats(caller.user_id, workspace.as_ref(), args.period)
+            .stats(caller.user_id, workspace.as_ref(), window)
             .await?;
         let scope = workspace
             .as_ref()
@@ -221,6 +340,35 @@ impl TradstryMcp {
             args.dimension.label()
         );
 
+        let scoped = |mut data: Value, rows: Vec<Value>| {
+            let wid = workspace.as_ref().map(|w| w.id);
+            let filters = json!([
+                "breakdown",
+                args.dimension.label(),
+                wid,
+                window.from,
+                window.to
+            ]);
+            let (range, mut page) = match page(
+                caller.user_id,
+                filters,
+                args.cursor.as_deref(),
+                args.limit,
+                rows.len(),
+            ) {
+                Ok(v) => v,
+                Err(e) => return Err(tool_error(e)),
+            };
+            page["groups"] = json!(&rows[range]);
+            page["from"] = json!(window.from);
+            page["toExclusive"] = json!(window.to);
+            page["workspaceId"] = json!(wid);
+            page["period"] = json!(args.period.phrase());
+            data.as_object_mut()
+                .unwrap()
+                .extend(page.as_object().unwrap().clone());
+            Ok(data)
+        };
         if let Dimension::TradesPerDay = args.dimension {
             let rows: Vec<Value> = stats
                 .trades_per_day
@@ -244,7 +392,10 @@ impl TradstryMcp {
             };
             return Ok(respond(
                 summary,
-                json!({ "dimension": "trades_per_day", "groups": rows }),
+                match scoped(json!({"dimension":"trades_per_day"}), rows) {
+                    Ok(v) => v,
+                    Err(e) => return Ok(e),
+                },
             ));
         }
 
@@ -293,11 +444,13 @@ impl TradstryMcp {
             "dimension": args.dimension.label(),
             "period": args.period.phrase(),
             "workspace": workspace.as_ref().map(|w| &w.name),
-            "groups": groups,
         });
         if let (Some(object), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
             object.extend(extra.clone());
         }
-        Ok(respond(summary, value))
+        Ok(match scoped(value, groups) {
+            Ok(data) => respond(summary, data),
+            Err(e) => e,
+        })
     }
 }

@@ -1,8 +1,9 @@
 //! Tradstry as a remote MCP server for ChatGPT and Claude, served from the
 //! backend at `/mcp` and signed in through Stytch Connected Apps. See
-//! `docs/plans/2026-11-02-feature-mcp-server-plan.md`.
+//! `docs/plans/2026-12-12-feature-conversational-mcp-plan.md`.
 
 mod auth;
+mod operations;
 mod period;
 mod prompts;
 mod tools;
@@ -26,6 +27,7 @@ use crate::auth::TokenVerifier;
 pub struct McpSettings {
     /// The public origin, e.g. `https://mcp.tradstry.com`. The endpoint is `{origin}/mcp`.
     pub public_origin: String,
+    pub write_clients: Vec<String>,
     /// The Connected Apps issuer: the Stytch custom domain.
     pub issuer: String,
     /// Verifies tokens locally; never falls back to Stytch's session API.
@@ -33,11 +35,12 @@ pub struct McpSettings {
 }
 
 /// `/mcp` plus its protected resource metadata, at both paths clients probe.
-pub fn router(pool: PgPool, settings: McpSettings, note_images_dir: std::path::PathBuf) -> Router {
+pub fn router(pool: PgPool, settings: McpSettings) -> Router {
     let origin = settings.public_origin.trim_end_matches('/').to_owned();
     let auth = Arc::new(McpAuth {
         pool: pool.clone(),
         verifier: settings.verifier,
+        write_clients: settings.write_clients,
         issuer: settings.issuer.trim_end_matches('/').to_owned(),
         resource: format!("{origin}/mcp"),
         metadata_url: format!("{origin}{METADATA_PATH}/mcp"),
@@ -57,13 +60,7 @@ pub fn router(pool: PgPool, settings: McpSettings, note_images_dir: std::path::P
         .with_allowed_hosts(allowed_hosts);
     let metadata_url: Arc<str> = Arc::from(auth.metadata_url.as_str());
     let service = StreamableHttpService::new(
-        move || {
-            Ok(TradstryMcp::new(
-                pool.clone(),
-                metadata_url.clone(),
-                note_images_dir.clone(),
-            ))
-        },
+        move || Ok(TradstryMcp::new(pool.clone(), metadata_url.clone())),
         LocalSessionManager::default().into(),
         config,
     );

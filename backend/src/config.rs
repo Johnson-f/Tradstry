@@ -50,6 +50,8 @@ pub struct Config {
     pub brokerage: Option<BrokerageConfig>,
     /// The public origin of the MCP endpoint, e.g. `https://mcp.tradstry.com`.
     pub mcp_public_url: String,
+    /// Connected App registrations verified to have no legacy write grants.
+    pub mcp_write_clients: Vec<String>,
 }
 
 impl std::fmt::Debug for StytchConfig {
@@ -134,6 +136,13 @@ impl Config {
             cors_allowed_origins,
             website_url,
             brokerage: brokerage_config(&var)?,
+            mcp_write_clients: var("MCP_V2_WRITE_CLIENTS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
             mcp_public_url: var("MCP_PUBLIC_URL")
                 .unwrap_or_else(|| format!("http://localhost:{port}"))
                 .trim_end_matches('/')

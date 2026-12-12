@@ -29,11 +29,13 @@ pub const METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 #[derive(Clone, Debug)]
 pub struct McpCaller {
     pub user_id: Uuid,
+    pub client_id: String,
     pub can_write: bool,
 }
 
 pub struct McpAuth {
     pub pool: PgPool,
+    pub write_clients: Vec<String>,
     pub verifier: TokenVerifier,
     /// The Connected Apps issuer: the Stytch custom domain.
     pub issuer: String,
@@ -135,7 +137,14 @@ pub async fn authenticate(
             READ_SCOPE,
         );
     }
-    let can_write = scopes.contains(&WRITE_SCOPE);
+    let client_id = claims
+        .other
+        .get("client_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let has_scope = scopes.contains(&WRITE_SCOPE);
+    let can_write =
+        has_scope && !client_id.is_empty() && auth.write_clients.iter().any(|id| id == client_id);
     tracing::debug!(
         aud = %claims.other.get("aud").map(ToString::to_string).unwrap_or_default(),
         client_id = claims.other.get("client_id").and_then(|id| id.as_str()).unwrap_or(""),
@@ -170,11 +179,15 @@ pub async fn authenticate(
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         };
         if calls_write_tool(&bytes) {
+            if has_scope {
+                return (StatusCode::FORBIDDEN, Json(json!({"error":"consent_required",
+                    "error_description":"V2 writes are disabled until renewed consent is verified for this client."}))).into_response();
+            }
             return auth.challenge(
                 StatusCode::FORBIDDEN,
                 Some((
                     "insufficient_scope",
-                    "Adding to your journal needs the tradstry:write permission",
+                    "Editing your journal needs the tradstry:write permission",
                 )),
                 &format!("{READ_SCOPE} {WRITE_SCOPE}"),
             );
@@ -183,6 +196,7 @@ pub async fn authenticate(
     }
     request.extensions_mut().insert(McpCaller {
         user_id: user.id,
+        client_id: client_id.to_owned(),
         can_write,
     });
     next.run(request).await
@@ -197,6 +211,6 @@ fn calls_write_tool(body: &[u8]) -> bool {
         message["method"] == "tools/call"
             && message["params"]["name"]
                 .as_str()
-                .is_some_and(|name| super::tools::WRITE_TOOLS.contains(&name))
+                .is_some_and(super::tools::is_write)
     })
 }

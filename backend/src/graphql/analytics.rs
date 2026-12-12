@@ -13,6 +13,18 @@ pub struct AnalyticsQuery;
 
 #[Object]
 impl AnalyticsQuery {
+    /// All-time executed dollar volume for one workspace, before fees.
+    async fn trading_volume(
+        &self,
+        ctx: &Context<'_>,
+        workspace_id: ID,
+    ) -> Result<analytics::TradingVolume> {
+        let (pool, user, workspace) = super::trades::context(ctx, &workspace_id).await?;
+        analytics::trading_volume(&pool, user, workspace)
+            .await
+            .map_err(to_graphql)
+    }
+
     /// Statistics over trades closed in the window: one workspace, or all of
     /// them when `workspaceId` is null.
     async fn trade_stats(

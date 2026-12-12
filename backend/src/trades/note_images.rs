@@ -143,12 +143,17 @@ async fn upload(
     data: Bytes,
 ) -> Result<Json<Value>, ImageError> {
     let user = owner(&state, &claims).await?;
-    anchor_fill(&state.pool, user, workspace, &trade)
-        .await
-        .map_err(|e| match e {
-            TradeError::NotFound => NOT_FOUND,
-            other => internal(other),
-        })?;
+    anchor_fill(
+        &mut *state.pool.acquire().await.map_err(internal)?,
+        user,
+        workspace,
+        &trade,
+    )
+    .await
+    .map_err(|e| match e {
+        TradeError::NotFound => NOT_FOUND,
+        other => internal(other),
+    })?;
     let declared = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())

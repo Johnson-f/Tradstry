@@ -1,6 +1,6 @@
 use async_graphql::{Context, ID, Object, Result, SimpleObject};
 
-use super::user::current_user;
+use super::user::current_identity;
 use crate::auth::AuthClaims;
 
 #[derive(SimpleObject)]
@@ -21,7 +21,7 @@ pub struct MeQuery;
 impl MeQuery {
     /// The signed-in user. A web session's first call creates the account.
     async fn me(&self, ctx: &Context<'_>) -> Result<Me> {
-        let user = current_user(ctx).await?;
+        let user = current_identity(ctx).await?;
         let claims = ctx.data::<AuthClaims>()?;
         let present = |value: String| Some(value).filter(|value| !value.is_empty());
         Ok(Me {
