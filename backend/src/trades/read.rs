@@ -135,7 +135,7 @@ macro_rules! annotation_labels {
             " AS tags, ",
             label_list!("mistake"),
             " AS mistakes, CASE WHEN a.playbook_id IS NOT NULL THEN json_build_object('id',a.playbook_id,
-             'name',a.playbook_snapshot->>'name','version',a.playbook_snapshot->'version','archived',a.playbook_snapshot->'archived', 'variation',a.playbook_snapshot->'variation') END AS playbook"
+             'name',a.playbook_snapshot->>'name','version',a.playbook_snapshot->'version','archived',a.playbook_snapshot->'archived', 'selected_edges',COALESCE(a.playbook_snapshot->'selected_edges','[]'::jsonb)) END AS playbook"
         )
     };
 }

@@ -84,7 +84,7 @@ export function RuleTab({ workspaceId, workspaceName, rule }: { workspaceId: str
                   <p className="mt-1 text-2xl font-semibold tracking-tight tabular-nums">{money(rule.balance)}</p>
                 </div>
               ) : (
-                <div className="grid min-w-0 content-start gap-1.5">
+                <div className="grid min-w-0 content-start gap-2">
                   <label htmlFor={`${id}-balance`} className="text-xs text-muted-foreground">Account balance</label>
                   <AffixInput
                     id={`${id}-balance`}

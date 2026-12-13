@@ -24,7 +24,9 @@ import { usePlaybook, usePlaybookStats, useWritePlaybook, type Playbook } from '
 import { useTrades } from '@/lib/client/trades/trades'
 import { tradeErrorMessage } from '@/lib/client/trades/trades-model'
 
-export const Route = createFileRoute('/_authenticated/w/$workspaceId/playbooks/$playbookId')({ component: Detail })
+export const Route = createFileRoute('/_authenticated/w/$workspaceId/playbooks/$playbookId')({
+  component: Detail,
+})
 
 function Detail() {
   const { workspaceId, playbookId } = Route.useParams()
@@ -130,103 +132,96 @@ function Book({ book, workspaceId }: { book: Playbook; workspaceId: string }) {
 }
 
 function RulesAndNotes({ book }: { book: Playbook }) {
+  const sections = (
+    node: { entryRules: Array<{ id: string; text: string }>; exitRules: Array<{ id: string; text: string }> },
+    shared = false,
+  ) => (
+    <div className="grid gap-4 sm:grid-cols-2">
+      {(['entryRules', 'exitRules'] as const).map((key) => (
+        <div key={key} className="space-y-1.5">
+          <h5 className="text-sm font-medium">
+            {shared ? 'Shared ' : ''}
+            {key === 'entryRules' ? 'entry rules' : 'exit rules'}
+          </h5>
+          {node[key].length ? (
+            <ol className="list-decimal space-y-1 pl-5 text-sm">
+              {node[key].map((rule) => (
+                <li key={rule.id} className="break-words">
+                  {rule.text}
+                </li>
+              ))}
+            </ol>
+          ) : (
+            <p className="text-xs text-muted-foreground">No rules in this section.</p>
+          )}
+        </div>
+      ))}
+    </div>
+  )
   return (
     <div className="space-y-6">
-      {!book.variations?.length && (
-        <dl className="grid gap-5 md:grid-cols-2">
-          {(
-            [
-              ['Edges', Target, book.edges],
-              ['Entry tactics', MousePointer2, book.entryTactics],
-            ] as const
-          ).map(([title, Icon, labels]) => (
-            <div key={title} className="min-w-0 space-y-2.5">
-              <dt className="flex items-center gap-2 font-medium text-muted-foreground">
-                <Icon className="size-4" aria-hidden />
-                {title}
-              </dt>
-              <dd className="flex flex-wrap gap-1.5">
-                {labels.map((label) => (
-                  <Badge
-                    key={label.id}
-                    variant="secondary"
-                    className="h-auto max-w-full rounded-md px-2.5 py-1 text-[13px] whitespace-normal [overflow-wrap:anywhere]"
-                  >
-                    {label.color && (
-                      <span
-                        aria-hidden
-                        className="size-2 shrink-0 rounded-full"
-                        style={{ backgroundColor: label.color }}
-                      />
-                    )}
-                    {label.name}
-                    {label.archived && ' · Archived'}
-                  </Badge>
-                ))}
-                {!labels.length && <span className="text-muted-foreground">None selected</span>}
-              </dd>
-            </div>
-          ))}
-        </dl>
-      )}
       <div className="grid gap-5 md:grid-cols-2">
         {(
           [
-            [book.variations?.length ? 'Shared entry rules' : 'Entry rules', LogIn, book.entryRules],
-            [book.variations?.length ? 'Shared exit rules' : 'Exit rules', LogOut, book.exitRules],
+            ['Shared entry rules', LogIn, book.entryRules],
+            ['Shared exit rules', LogOut, book.exitRules],
           ] as const
         ).map(([title, Icon, rules]) => (
           <Card key={title} className="min-w-0 gap-0 py-0 shadow-none">
             <h2 className="flex items-center gap-2 border-b border-border/70 bg-muted/35 px-5 py-3.5 text-[15px] font-semibold">
               <Icon className="size-4 text-muted-foreground" aria-hidden />
               {title}
-              <span className="ml-auto text-sm font-normal text-muted-foreground tabular-nums">{rules.length}</span>
+              <span className="ml-auto text-sm font-normal text-muted-foreground tabular-nums">
+                {rules.length}
+              </span>
             </h2>
             {rules.length ? (
-              <ol className="divide-y divide-border/60 px-5" role="list">
+              <ol className="divide-y divide-border/60 px-5">
                 {rules.map((rule, index) => (
                   <li key={rule.id} className="flex items-start gap-3 py-4 leading-6">
-                    <span
-                      aria-hidden
-                      className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-muted text-xs font-medium text-muted-foreground tabular-nums"
-                    >
+                    <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-muted text-xs tabular-nums">
                       {index + 1}
                     </span>
-                    <span className="min-w-0 [overflow-wrap:anywhere]">{rule.text}</span>
+                    <span className="min-w-0 break-words">{rule.text}</span>
                   </li>
                 ))}
               </ol>
             ) : (
-              <p className="px-5 py-4 text-muted-foreground">No {title.toLowerCase()} yet.</p>
+              <p className="px-5 py-4 text-muted-foreground">No {title.toLowerCase()}.</p>
             )}
           </Card>
         ))}
       </div>
-      {!!book.variations?.length && (
+      {!!book.structure?.length && (
         <section className="space-y-4">
-          <h3 className="font-medium">Variations</h3>
-          {book.variations.map((v) => (
-            <div key={v.id} className="space-y-3 rounded-xl border p-4">
-              <h4 className="font-medium">
-                {v.name}
-                {v.archived ? ' · Archived' : ''}
+          <h3 className="font-medium">Edges and entry tactics</h3>
+          {book.structure.map((edge) => (
+            <section key={edge.id} className="space-y-4 rounded-xl border p-4">
+              <h4 className="flex items-center gap-2 font-medium">
+                <Target className="size-4 text-muted-foreground" aria-hidden />
+                {edge.label.name}
+                {(edge.archived || edge.label.archived) && (
+                  <span className="text-xs text-muted-foreground">Archived</span>
+                )}
               </h4>
-              <p className="text-sm text-muted-foreground">
-                {[...v.edges, ...v.entryTactics].map((l) => l.name).join(' · ') || 'No labels'}
-              </p>
-              {(['entryRules', 'exitRules'] as const).map((section) => (
-                <div key={section}>
-                  <h5 className="text-sm font-medium">{section === 'entryRules' ? 'Entry rules' : 'Exit rules'}</h5>
-                  <ol className="list-decimal space-y-1 pl-5 text-sm">
-                    {v[section].map((rule) => (
-                      <li key={rule.id} className="break-words">
-                        {rule.text}
-                      </li>
-                    ))}
-                  </ol>
+              {sections(edge, true)}
+              {edge.tactics.length > 0 && (
+                <div className="space-y-3">
+                  {edge.tactics.map((tactic) => (
+                    <section key={tactic.id} className="space-y-3 rounded-lg border bg-muted/20 p-3">
+                      <h5 className="flex items-center gap-2 text-sm font-medium">
+                        <MousePointer2 className="size-3.5 text-muted-foreground" aria-hidden />
+                        {tactic.label.name}
+                        {(tactic.archived || tactic.label.archived) && (
+                          <span className="text-xs text-muted-foreground">Archived</span>
+                        )}
+                      </h5>
+                      {sections(tactic)}
+                    </section>
+                  ))}
                 </div>
-              ))}
-            </div>
+              )}
+            </section>
           ))}
         </section>
       )}
@@ -287,42 +282,53 @@ function Overview({ workspaceId, id }: { workspaceId: string; id: string }) {
           </div>
         ))}
       </dl>
-      {!!row?.variations?.length && (
+      {!!row?.edges?.length && (
         <section className="space-y-3">
-          <h2 className="text-lg font-semibold">Results by variation</h2>
+          <h2 className="text-lg font-semibold">Results by edge and tactic</h2>
+          <p className="text-xs text-muted-foreground">
+            A trade can appear under several tactics; overall totals count it once. Tactic adherence includes
+            shared playbook and edge rules.
+          </p>
           <div className="overflow-x-auto rounded-xl border">
             <table className="w-full text-left text-sm tabular-nums">
               <thead className="bg-muted/40">
                 <tr>
-                  {['Variation', 'Closed trades', 'Net P&L', 'Win rate', 'Rule adherence'].map((title) => (
-                    <th key={title} className="whitespace-nowrap px-4 py-3 font-medium">
-                      {title}
-                    </th>
-                  ))}
+                  {['Edge / tactic', 'Closed trades', 'Net P&L', 'Win rate', 'Rule adherence'].map(
+                    (title) => (
+                      <th key={title} className="whitespace-nowrap px-4 py-3 font-medium">
+                        {title}
+                      </th>
+                    ),
+                  )}
                 </tr>
               </thead>
               <tbody>
-                {row.variations.map((v) => (
-                  <tr key={v.variationId ?? 'none'} className="border-t">
-                    <td className="px-4 py-3">
-                      {v.name}
-                      {v.archived ? ' · Archived' : ''}
-                    </td>
-                    <td className="px-4 py-3">{v.performance.closed}</td>
-                    <td className="px-4 py-3">
-                      <Pnl value={v.performance.net} />
-                    </td>
-                    <td className="px-4 py-3">
-                      {v.performance.winRate == null ? '—' : Math.round(Number(v.performance.winRate) * 100) + '%'}
-                    </td>
-                    <td className="px-4 py-3">
-                      {v.overall.followed + v.overall.broken
-                        ? Math.round((100 * v.overall.followed) / (v.overall.followed + v.overall.broken)) + '%'
-                        : '—'}
-                      <span className="ml-2 text-muted-foreground">({v.overallTrades} scored)</span>
-                    </td>
-                  </tr>
-                ))}
+                {row.edges
+                  .flatMap((edge) => [edge, ...edge.tactics])
+                  .map((v) => (
+                    <tr key={v.tacticId ?? v.edgeId ?? 'none'} className="border-t">
+                      <td className={v.tacticId ? 'py-3 pr-4 pl-8' : 'px-4 py-3 font-medium'}>
+                        {v.name}
+                        {v.archived ? ' · Inactive' : ''}
+                      </td>
+                      <td className="px-4 py-3">{v.performance.closed}</td>
+                      <td className="px-4 py-3">
+                        <Pnl value={v.performance.net} />
+                      </td>
+                      <td className="px-4 py-3">
+                        {v.performance.winRate == null
+                          ? '—'
+                          : Math.round(Number(v.performance.winRate) * 100) + '%'}
+                      </td>
+                      <td className="px-4 py-3">
+                        {v.overall.followed + v.overall.broken
+                          ? Math.round((100 * v.overall.followed) / (v.overall.followed + v.overall.broken)) +
+                            '%'
+                          : '—'}
+                        <span className="ml-2 text-muted-foreground">({v.overallTrades} scored)</span>
+                      </td>
+                    </tr>
+                  ))}
               </tbody>
             </table>
           </div>

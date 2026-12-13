@@ -888,7 +888,7 @@ function EditDialog({ label, onClose }: { label: JournalLabel; onClose: () => vo
             )
           }}
         >
-          <div className="flex flex-col gap-1.5">
+          <div className="flex flex-col gap-2">
             <Label htmlFor={`${id}-name`}>Name</Label>
             <Input
               id={`${id}-name`}
@@ -899,7 +899,7 @@ function EditDialog({ label, onClose }: { label: JournalLabel; onClose: () => vo
               className="h-9"
             />
           </div>
-          <div className="flex flex-col gap-1.5">
+          <div className="flex flex-col gap-2">
             <Label htmlFor={`${id}-description`}>Description</Label>
             <textarea
               id={`${id}-description`}

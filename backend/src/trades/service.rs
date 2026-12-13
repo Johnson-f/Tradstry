@@ -729,7 +729,7 @@ pub(crate) async fn save_entry_in(
         if let Some(answers) = initial_answers {
             use super::playbooks::{PlaybookAction, PlaybookChange};
             let answer = PlaybookChange {
-                variation_id: change.variation_id.clone(),
+                selections: change.selections.clone(),
                 action: PlaybookAction::Answer,
                 id: change.id.clone(),
                 version: change.version,

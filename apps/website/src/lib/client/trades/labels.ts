@@ -45,7 +45,7 @@ export function labelsOf(labels: JournalLabel[] | undefined, kind: LabelKind): J
 /** Labels refetch before the mutation settles, so a new ID is already in the catalog. */
 function useLabelMutation<Variables, Result>(run: (variables: Variables) => Promise<Result>) {
   const invalidate = useInvalidateTrades()
-  return useMutation({ mutationFn: run, onSuccess: () => invalidate() })
+  return useMutation({ mutationKey: [...TRADES_KEY, 'label-write'], mutationFn: run, onSuccess: () => invalidate() })
 }
 
 /** Creates the label, or (with `reuse`) returns the active one that already has the name. */

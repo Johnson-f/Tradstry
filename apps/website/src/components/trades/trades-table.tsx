@@ -20,6 +20,7 @@ import {
   tone,
 } from '@/lib/client/trades/trades-model'
 import { formatDateTime } from '@/lib/format'
+import { selectionLabel } from '@/lib/client/trades/playbooks'
 
 const tableClass =
   'min-w-240 border-y border-border/50 text-[15px] [&_tr]:border-border/50 [&_th]:h-10 [&_th]:border-r [&_th]:border-border/50 [&_th]:px-4 [&_th]:text-[13px] [&_th]:font-normal [&_th]:text-muted-foreground [&_th:last-child]:border-r-0 [&_td]:border-r [&_td]:border-border/50 [&_td]:px-4 [&_td]:py-1.5 [&_td:last-child]:border-r-0 [&_th:first-child]:pl-0 [&_td:first-child]:pl-0'
@@ -114,8 +115,8 @@ export function TradesTable({
                 </TableCell>
                 <TableCell>
                   {trade.annotation?.playbook && (
-                    <p className="max-w-64 truncate text-[13px] font-medium" title={[trade.annotation.playbook.name,trade.annotation.playbook.variation?.name].filter(Boolean).join(' · ')}>
-                      {trade.annotation.playbook.name}{trade.annotation.playbook.variation && ' · '+trade.annotation.playbook.variation.name}
+                    <p className="max-w-64 truncate text-[13px] font-medium" title={[trade.annotation.playbook.name, selectionLabel(trade.annotation.playbook)].filter(Boolean).join(' · ')}>
+                      {trade.annotation.playbook.name}{selectionLabel(trade.annotation.playbook) && ' · ' + selectionLabel(trade.annotation.playbook)}
                     </p>
                   )}
                   {labels.length > 0 ? (

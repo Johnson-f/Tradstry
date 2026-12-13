@@ -39,6 +39,7 @@ import {
   tradeErrorMessage,
 } from '@/lib/client/trades/trades-model'
 import { formatDate, formatDateTime } from '@/lib/format'
+import { selectionLabel } from '@/lib/client/trades/playbooks'
 
 export const Route = createFileRoute('/_authenticated/w/$workspaceId/journal/$tradeId')({
   component: TradePage,
@@ -264,7 +265,7 @@ function JournalLabels({ annotation }: { annotation: TradeAnnotation | null }) {
         Journal
       </h2>
       <dl className="mt-2">
-        {annotation.playbook && <Tile label="Playbook">{annotation.playbook.name}{annotation.playbook.variation && ` · ${annotation.playbook.variation.name}`}</Tile>}
+        {annotation.playbook && <Tile label="Playbook">{annotation.playbook.name}{selectionLabel(annotation.playbook) && ' · ' + selectionLabel(annotation.playbook)}</Tile>}
         <Tile label="Edges">
           <Chips labels={edges} />
         </Tile>

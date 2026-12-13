@@ -79,6 +79,8 @@ const LABEL_SELECT: &str =
     (SELECT count(DISTINCT playbook_id) FROM (
         SELECT playbook_id FROM playbook_labels WHERE label_id=l.id
         UNION SELECT playbook_id FROM playbook_variation_labels WHERE label_id=l.id
+        UNION SELECT playbook_id FROM playbook_edges WHERE label_id=l.id
+        UNION SELECT playbook_id FROM playbook_tactics WHERE label_id=l.id
     ) used) AS playbook_count
     FROM journal_labels l";
 
@@ -316,6 +318,18 @@ pub async fn merge(pool: &PgPool, user_id: Uuid, from: Uuid, into: Uuid) -> Resu
             "Only labels of the same kind can be merged",
         );
     }
+    let collision: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM playbook_edges a JOIN playbook_edges b ON a.playbook_id=b.playbook_id
+            WHERE a.label_id=$1 AND b.label_id=$2 AND a.archived_at IS NULL AND b.archived_at IS NULL)
+         OR EXISTS(SELECT 1 FROM playbook_tactics a JOIN playbook_tactics b ON a.edge_id=b.edge_id
+            WHERE a.label_id=$1 AND b.label_id=$2 AND a.archived_at IS NULL AND b.archived_at IS NULL)"
+    ).bind(from).bind(into).fetch_one(&mut *tx).await?;
+    if collision {
+        return invalid(
+            "LABEL_IN_USE",
+            "These labels have separate rule cards. Remove or archive one card before merging.",
+        );
+    }
     super::playbooks::merge_provenance(&mut tx, user_id, from, into).await?;
     sqlx::query(
         "UPDATE trade_annotations SET record_version=record_version+1, updated_at=now()
@@ -327,11 +341,23 @@ pub async fn merge(pool: &PgPool, user_id: Uuid, from: Uuid, into: Uuid) -> Resu
     sqlx::query(
         "UPDATE playbooks SET record_version=record_version+1, updated_at=now()
         WHERE id IN (SELECT playbook_id FROM playbook_labels WHERE label_id=$1
-            UNION SELECT playbook_id FROM playbook_variation_labels WHERE label_id=$1)",
+            UNION SELECT playbook_id FROM playbook_variation_labels WHERE label_id=$1
+            UNION SELECT playbook_id FROM playbook_edges WHERE label_id=$1
+            UNION SELECT playbook_id FROM playbook_tactics WHERE label_id=$1)",
     )
     .bind(from)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("UPDATE playbook_edges SET label_id=$2 WHERE label_id=$1")
+        .bind(from)
+        .bind(into)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE playbook_tactics SET label_id=$2 WHERE label_id=$1")
+        .bind(from)
+        .bind(into)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("INSERT INTO playbook_variation_labels(user_id,playbook_id,variation_id,label_id,kind)
         SELECT user_id,playbook_id,variation_id,$2,kind FROM playbook_variation_labels WHERE label_id=$1 ON CONFLICT DO NOTHING")
         .bind(from).bind(into).execute(&mut *tx).await?;
