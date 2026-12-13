@@ -327,6 +327,30 @@ async fn every_tool_and_prompt_is_listed_with_its_permission(pool: PgPool) {
         );
         assert_eq!(tool["outputSchema"]["type"], "object");
         assert_eq!(tool["inputSchema"]["type"], "object", "{}", tool["name"]);
+        if tool["name"] == "manage_playbook" {
+            let schema = &tool["inputSchema"];
+            let action = &schema["$defs"]["Manage"]["oneOf"];
+            assert!(
+                action.as_array().is_some_and(|choices| choices
+                    .iter()
+                    .all(|v| v["properties"]["target"]["const"].is_string()
+                        && v["required"].as_array().unwrap().contains(&json!("target")))),
+                "{schema}"
+            );
+            assert!(schema["$defs"]["Definition"]["properties"]["variations"].is_object());
+            for field in ["name", "position", "entry_rules", "exit_rules"] {
+                assert!(schema["$defs"]["VariationFields"]["properties"][field].is_object());
+            }
+        }
+        if ["get_playbooks", "get_trades", "journal_trade", "analyze"]
+            .contains(&tool["name"].as_str().unwrap())
+        {
+            assert!(
+                tool["inputSchema"].to_string().contains("\"variation_id\""),
+                "{} must advertise its variation input",
+                tool["name"]
+            );
+        }
         let scopes = &tool["_meta"]["securitySchemes"][0]["scopes"];
         assert_eq!(
             scopes.as_array().unwrap().len(),
@@ -903,4 +927,481 @@ async fn changed_balance_requires_approval_before_a_plan_is_saved_and_linked(poo
     assert_eq!(trade["plan"]["note"], "Base breakout");
     let none_open = tool(&origin, &writer, "plan_trade", json!({"mode":"list"})).await;
     assert_eq!(none_open["structuredContent"]["data"]["plans"], json!([]));
+}
+#[sqlx::test]
+async fn mcp_selects_and_confirms_variations_without_resetting_an_identical_choice(pool: PgPool) {
+    let origin = spawn(pool).await;
+    let web = test_jwt::session_token("user-1", "ada@example.com", "Ada");
+    let workspace = seed(&origin, &web).await;
+    let token = test_jwt::connected_app_token("user-1", "tradstry:read tradstry:write");
+    let created=tool(&origin,&token,"manage_playbook",json!({"operation_id":tradstry::db::new_id(),"command":{
+        "target":"playbook","action":"create","fields":{
+            "name":"Opening range","entry_rules":[{"text":"Shared entry"}],"exit_rules":[{"text":"Shared exit"}],
+            "variations":[
+                {"action":"create","fields":{"name":"Breakout","entry_rules":[{"text":"Breakout entry"}]}},
+                {"action":"create","fields":{"name":"Pullback","entry_rules":[{"text":"Pullback entry"}]}}
+            ]
+        }
+    }})).await;
+    assert_eq!(created["structuredContent"]["status"], "saved", "{created}");
+    let b = &created["structuredContent"]["data"];
+    let variation = &b["variations"][1]["id"];
+    let detail = tool(
+        &origin,
+        &token,
+        "get_playbooks",
+        json!({"mode":"detail","playbook_id":b["id"],"variation_id":variation}),
+    )
+    .await;
+    let effective = &detail["structuredContent"]["data"]["effective"];
+    assert_eq!(effective["entryRules"].as_array().unwrap().len(), 2);
+    assert_eq!(effective["exitRules"].as_array().unwrap().len(), 1);
+    let found = tool(
+        &origin,
+        &token,
+        "get_trades",
+        json!({"mode":"search","symbol":"AAPL"}),
+    )
+    .await;
+    let t = &found["structuredContent"]["data"]["trades"][0];
+    let mut request = json!({"operation_id":t["operationId"],"command":{
+        "trade_id":t["id"],"revision":t["revision"],
+        "playbook":{"action":"apply","playbook_id":b["id"],"version":1,"edge_ids":[],"entry_tactic_ids":[]}
+    }});
+    let missing = tool(&origin, &token, "journal_trade", request.clone()).await;
+    assert_eq!(
+        missing["structuredContent"]["status"], "needs_input",
+        "{missing}"
+    );
+    request["command"]["playbook"]["variation_id"] = variation.clone();
+    request["command"]["answers"] = json!(
+        effective["entryRules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(effective["exitRules"].as_array().unwrap())
+            .map(|r| json!({"rule_id":r["id"],"state":"followed"}))
+            .collect::<Vec<_>>()
+    );
+    let saved = tool(&origin, &token, "journal_trade", request.clone()).await;
+    assert_eq!(
+        saved["structuredContent"]["data"]["review"]["overall"]["followed"], 3,
+        "{saved}"
+    );
+    assert_eq!(
+        tool(&origin, &token, "journal_trade", request.clone()).await["structuredContent"]["status"],
+        "replayed"
+    );
+    let report = tool(
+        &origin,
+        &token,
+        "analyze",
+        json!({"mode":"playbooks","playbook_id":b["id"],"variation_id":variation,"period":"all"}),
+    )
+    .await;
+    let selected = &report["structuredContent"]["data"]["playbooks"][0]["selected"];
+    assert_eq!(selected["closed"], 1, "{report}");
+    assert_eq!(selected["net"], "100.00");
+    let website=graphql(&origin,&web,"query($w:ID!){playbookStats(workspaceId:$w){closed net variations{variationId performance{closed net}}}}",json!({"w":workspace})).await;
+    assert_eq!(
+        website["playbookStats"][0]["variations"][0]["performance"]["net"],
+        selected["net"]
+    );
+    assert_eq!(
+        website["playbookStats"][0]["variations"][0]["variationId"],
+        *variation
+    );
+    let mut same = request.clone();
+    same["operation_id"] = json!(tradstry::db::new_id());
+    same["command"]["revision"] = saved["structuredContent"]["data"]["trade"]["revision"].clone();
+    same["command"].as_object_mut().unwrap().remove("answers");
+    assert_eq!(
+        tool(&origin, &token, "journal_trade", same.clone()).await["structuredContent"]["status"],
+        "unchanged"
+    );
+    same["operation_id"] = json!(tradstry::db::new_id());
+    same["command"]["playbook"]["variation_id"] = b["variations"][0]["id"].clone();
+    let preview = tool(&origin, &token, "journal_trade", same.clone()).await;
+    assert_eq!(
+        preview["structuredContent"]["status"], "confirmation_required",
+        "{preview}"
+    );
+    same["confirmation_token"] = preview["structuredContent"]["data"]["confirmationToken"].clone();
+    let changed = tool(&origin, &token, "journal_trade", same).await;
+    assert_eq!(
+        changed["structuredContent"]["data"]["review"]["overall"]["pending"], 3,
+        "{changed}"
+    );
+
+    let mut edit = json!({"operation_id":tradstry::db::new_id(),"command":{"target":"playbook","action":"edit","id":b["id"],"version":1,"fields":{
+        "variations":[{"action":"edit","id":variation,"fields":{"entry_rules":[{"text":"New rule"}]}}]
+    }}});
+    let shown = tool(&origin, &token, "manage_playbook", edit.clone()).await;
+    assert_eq!(
+        shown["structuredContent"]["status"], "confirmation_required",
+        "{shown}"
+    );
+    edit["confirmation_token"] = shown["structuredContent"]["data"]["confirmationToken"].clone();
+    let updated = tool(&origin, &token, "manage_playbook", edit).await;
+    assert_eq!(updated["structuredContent"]["status"], "saved", "{updated}");
+}
+
+async fn edit_playbook(origin: &str, token: &str, book: &Value, fields: Value) -> Value {
+    let mut request = json!({"operation_id":tradstry::db::new_id(),"command":{
+        "target":"playbook","action":"edit","id":book["id"],"version":book["version"],"fields":fields
+    }});
+    let preview = tool(origin, token, "manage_playbook", request.clone()).await;
+    assert_eq!(
+        preview["structuredContent"]["status"], "confirmation_required",
+        "{preview}"
+    );
+    request["confirmation_token"] =
+        preview["structuredContent"]["data"]["confirmationToken"].clone();
+    let saved = tool(origin, token, "manage_playbook", request.clone()).await;
+    assert_eq!(saved["structuredContent"]["status"], "saved", "{saved}");
+    assert_eq!(
+        tool(origin, token, "manage_playbook", request).await["structuredContent"]["status"],
+        "replayed"
+    );
+    saved["structuredContent"]["data"].clone()
+}
+
+#[sqlx::test]
+async fn variation_reads_and_search_preserve_archived_and_legacy_history(pool: PgPool) {
+    let origin = spawn(pool).await;
+    let web = test_jwt::session_token("user-1", "ada@example.com", "Ada");
+    seed(&origin, &web).await;
+    let token = test_jwt::connected_app_token("user-1", "tradstry:read tradstry:write");
+    let created = tool(&origin, &token, "manage_playbook", json!({"operation_id":tradstry::db::new_id(),"command":{
+        "target":"playbook","action":"create","fields":{"name":"Range","entry_rules":[{"text":"Wait for confirmation"}]}
+    }})).await;
+    let mut book = created["structuredContent"]["data"].clone();
+    let rule = book["entryRules"][0].clone();
+    let found = tool(&origin, &token, "get_trades", json!({"mode":"search"})).await;
+    let trades = found["structuredContent"]["data"]["trades"]
+        .as_array()
+        .unwrap();
+    let legacy = trades.iter().find(|t| t["symbol"] == "MSFT").unwrap();
+    let assigned = tool(&origin, &token, "journal_trade", json!({"operation_id":legacy["operationId"],"command":{
+        "trade_id":legacy["id"],"revision":legacy["revision"],
+        "playbook":{"action":"apply","playbook_id":book["id"],"version":book["version"],"edge_ids":[],"entry_tactic_ids":[]},
+        "answers":[{"rule_id":rule["id"],"state":"followed"}]
+    }})).await;
+    assert_eq!(
+        assigned["structuredContent"]["status"], "saved",
+        "{assigned}"
+    );
+    let original_review = assigned["structuredContent"]["data"]["review"].clone();
+    book = edit_playbook(&origin, &token, &book, json!({"variations":[
+        {"action":"create","fields":{"name":"Breakout","entry_rules":[{"text":"Break the range"}]}},
+        {"action":"create","fields":{"name":"Pullback"}}
+    ]})).await;
+    let variation = book["variations"][0]["id"].clone();
+    let other_variation = book["variations"][1]["id"].clone();
+    let detail = tool(
+        &origin,
+        &token,
+        "get_playbooks",
+        json!({"mode":"detail","playbook_id":book["id"],"variation_id":variation}),
+    )
+    .await;
+    let data = &detail["structuredContent"]["data"];
+    assert_eq!(data["assignable"], true);
+    let own_rules = data["selectedVariation"]["entryRules"].clone();
+    let answers = data["effective"]["entryRules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| json!({"rule_id":r["id"],"state":"followed"}))
+        .collect::<Vec<_>>();
+    let unassigned = tool(
+        &origin,
+        &token,
+        "get_trades",
+        json!({"mode":"search","review_status":"unassigned","variation_id":"none"}),
+    )
+    .await;
+    assert_eq!(unassigned["structuredContent"]["data"]["total"], 0);
+    for trade in trades.iter().filter(|t| t["symbol"] != "MSFT") {
+        let saved = tool(&origin, &token, "journal_trade", json!({"operation_id":trade["operationId"],"command":{
+            "trade_id":trade["id"],"revision":trade["revision"],
+            "playbook":{"action":"apply","playbook_id":book["id"],"version":book["version"],"variation_id":variation,"edge_ids":[],"entry_tactic_ids":[]},
+            "answers":answers
+        }})).await;
+        assert_eq!(saved["structuredContent"]["status"], "saved", "{saved}");
+    }
+    book = edit_playbook(
+        &origin,
+        &token,
+        &book,
+        json!({"variations":[{"action":"archive","id":variation}]}),
+    )
+    .await;
+    let archived = tool(
+        &origin,
+        &token,
+        "get_playbooks",
+        json!({"mode":"detail","playbook_id":book["id"],"variation_id":variation}),
+    )
+    .await;
+    let archived = &archived["structuredContent"]["data"];
+    assert_eq!(archived["assignable"], false);
+    assert!(archived["effective"].is_null());
+    assert_eq!(archived["selectedVariation"]["archived"], true);
+    assert_eq!(archived["selectedVariation"]["entryRules"], own_rules);
+    assert_eq!(archived["entryRules"][0], rule);
+    let first = tool(
+        &origin,
+        &token,
+        "get_trades",
+        json!({"mode":"search","playbook_id":book["id"],"variation_id":variation,"limit":1}),
+    )
+    .await;
+    let first = &first["structuredContent"]["data"];
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["variationFilter"], variation);
+    let second = tool(&origin, &token, "get_trades", json!({"mode":"search","playbook_id":book["id"],"variation_id":variation,"limit":1,"cursor":first["nextCursor"]})).await;
+    assert_eq!(second["structuredContent"]["data"]["total"], 2);
+    assert_ne!(
+        first["trades"][0]["id"],
+        second["structuredContent"]["data"]["trades"][0]["id"]
+    );
+    for filter in [json!("none"), other_variation] {
+        let changed = tool(&origin, &token, "get_trades", json!({"mode":"search","playbook_id":book["id"],"variation_id":filter,"limit":1,"cursor":first["nextCursor"]})).await;
+        assert_eq!(changed["isError"], true);
+    }
+    let flat = tool(
+        &origin,
+        &token,
+        "get_trades",
+        json!({"mode":"search","playbook_id":book["id"],"variation_id":"none"}),
+    )
+    .await;
+    assert_eq!(flat["structuredContent"]["data"]["total"], 1);
+    assert_eq!(
+        flat["structuredContent"]["data"]["trades"][0]["id"],
+        legacy["id"]
+    );
+    let history = tool(
+        &origin,
+        &token,
+        "get_trades",
+        json!({"mode":"detail","trade_id":legacy["id"]}),
+    )
+    .await;
+    assert_eq!(
+        history["structuredContent"]["data"]["review"],
+        original_review
+    );
+    let refused = tool(&origin, &token, "journal_trade", json!({"operation_id":tradstry::db::new_id(),"command":{
+        "trade_id":legacy["id"],"revision":flat["structuredContent"]["data"]["trades"][0]["revision"],
+        "playbook":{"action":"apply","playbook_id":book["id"],"version":book["version"],"variation_id":variation,"edge_ids":[],"entry_tactic_ids":[]}
+    }})).await;
+    assert_eq!(
+        refused["structuredContent"]["data"]["code"],
+        "INVALID_VARIATION"
+    );
+    let invalid = tool(
+        &origin,
+        &token,
+        "get_trades",
+        json!({"mode":"search","variation_id":"not-an-id"}),
+    )
+    .await;
+    assert_eq!(invalid["isError"], true);
+    let unknown = tool(
+        &origin,
+        &token,
+        "get_playbooks",
+        json!({"mode":"detail","playbook_id":book["id"],"variation_id":tradstry::db::new_id()}),
+    )
+    .await;
+    assert_eq!(unknown["isError"], true);
+    let stranger_web = test_jwt::session_token("user-2", "bob@example.com", "Bob");
+    graphql(&origin, &stranger_web, "{ me { id } }", json!({})).await;
+    let stranger = test_jwt::connected_app_token("user-2", "tradstry:read");
+    let private = tool(
+        &origin,
+        &stranger,
+        "get_playbooks",
+        json!({"mode":"detail","playbook_id":book["id"],"variation_id":variation}),
+    )
+    .await;
+    assert_eq!(private["isError"], true);
+    let private = tool(
+        &origin,
+        &stranger,
+        "get_trades",
+        json!({"mode":"search","variation_id":variation}),
+    )
+    .await;
+    assert_eq!(private["structuredContent"]["data"]["total"], 0);
+}
+
+#[sqlx::test]
+async fn mcp_variation_edits_preserve_labels_rules_and_omitted_variations(pool: PgPool) {
+    let origin = spawn(pool).await;
+    let web = test_jwt::session_token("user-1", "ada@example.com", "Ada");
+    graphql(&origin, &web, "{ me { id } }", json!({})).await;
+    let token = test_jwt::connected_app_token("user-1", "tradstry:read tradstry:write");
+    let mut labels = vec![];
+    for (kind, name) in [("edge", "Volume"), ("entry_tactic", "Retest")] {
+        let label = tool(
+            &origin,
+            &token,
+            "manage_playbook",
+            json!({"operation_id":tradstry::db::new_id(),"command":{
+                "target":"label","action":"create","kind":kind,"fields":{"name":name}
+            }}),
+        )
+        .await;
+        assert_eq!(label["structuredContent"]["status"], "saved", "{label}");
+        labels.push(label["structuredContent"]["data"]["id"].clone());
+    }
+    let created = tool(&origin, &token, "manage_playbook", json!({"operation_id":tradstry::db::new_id(),"command":{
+        "target":"playbook","action":"create","fields":{
+            "name":"Range","edge_ids":[labels[0]],"entry_tactic_ids":[labels[1]],
+            "entry_rules":[{"text":"Wait for confirmation"}],"exit_rules":[{"text":"Respect the stop"}]
+        }
+    }})).await;
+    let mut book = created["structuredContent"]["data"].clone();
+    let shared = book["entryRules"][0].clone();
+    book = edit_playbook(&origin, &token, &book, json!({"edge_ids":[],"entry_tactic_ids":[],"variations":[
+        {"action":"create","fields":{"name":"Original setup","position":0,"edge_ids":[labels[0]],"entry_tactic_ids":[labels[1]]}},
+        {"action":"create","fields":{"name":"Pullback","position":1,"entry_rules":[{"text":"Wait for a retest"}]}}
+    ]})).await;
+    let a = book["variations"][0]["id"].clone();
+    let b = book["variations"][1]["id"].clone();
+    assert_eq!(book["edges"], json!([]));
+    assert_eq!(book["entryTactics"], json!([]));
+    assert_eq!(book["variations"][0]["edges"][0]["id"], labels[0]);
+    assert_eq!(book["variations"][0]["entryTactics"][0]["id"], labels[1]);
+    let untouched = tool(
+        &origin,
+        &token,
+        "get_playbooks",
+        json!({"mode":"detail","playbook_id":book["id"],"variation_id":b}),
+    )
+    .await;
+    let untouched = untouched["structuredContent"]["data"]["selectedVariation"].clone();
+    let duplicate = tool(
+        &origin,
+        &token,
+        "manage_playbook",
+        json!({"operation_id":tradstry::db::new_id(),"command":{
+            "target":"playbook","action":"edit","id":book["id"],"version":book["version"],"fields":{
+                "variations":[{"action":"edit","id":a,"fields":{"entry_rules":[shared]}}]
+            }
+        }}),
+    )
+    .await;
+    assert_eq!(
+        duplicate["structuredContent"]["data"]["code"],
+        "INVALID_RULE"
+    );
+    let unchanged = tool(
+        &origin,
+        &token,
+        "get_playbooks",
+        json!({"mode":"detail","playbook_id":book["id"],"variation_id":a}),
+    )
+    .await;
+    assert_eq!(
+        unchanged["structuredContent"]["data"]["version"],
+        book["version"]
+    );
+    assert_eq!(
+        unchanged["structuredContent"]["data"]["entryRules"],
+        json!([shared])
+    );
+    assert_eq!(
+        unchanged["structuredContent"]["data"]["selectedVariation"]["entryRules"],
+        json!([])
+    );
+    book = edit_playbook(
+        &origin,
+        &token,
+        &book,
+        json!({"entry_rules":[],"variations":[
+            {"action":"edit","id":a,"fields":{"name":"Breakout","entry_rules":[shared]}}
+        ]}),
+    )
+    .await;
+    let detail = tool(
+        &origin,
+        &token,
+        "get_playbooks",
+        json!({"mode":"detail","playbook_id":book["id"],"variation_id":a}),
+    )
+    .await;
+    assert_eq!(
+        detail["structuredContent"]["data"]["selectedVariation"]["entryRules"],
+        json!([shared])
+    );
+    assert_eq!(
+        detail["structuredContent"]["data"]["effective"]["entryRules"],
+        json!([shared])
+    );
+    let retained = tool(
+        &origin,
+        &token,
+        "get_playbooks",
+        json!({"mode":"detail","playbook_id":book["id"],"variation_id":b}),
+    )
+    .await;
+    assert_eq!(
+        retained["structuredContent"]["data"]["selectedVariation"],
+        untouched
+    );
+    book = edit_playbook(
+        &origin,
+        &token,
+        &book,
+        json!({"entry_rules":[shared],"variations":[
+            {"action":"edit","id":a,"fields":{"entry_rules":[],"position":1}},
+            {"action":"edit","id":b,"fields":{"position":0}}
+        ]}),
+    )
+    .await;
+    assert_eq!(book["entryRules"], json!([shared]));
+    assert_eq!(book["variations"][0]["id"], b);
+    assert_eq!(book["variations"][1]["id"], a);
+    book = edit_playbook(
+        &origin,
+        &token,
+        &book,
+        json!({"variations":[{"action":"archive","id":a}]}),
+    )
+    .await;
+    let archived = tool(
+        &origin,
+        &token,
+        "get_playbooks",
+        json!({"mode":"detail","playbook_id":book["id"],"variation_id":a}),
+    )
+    .await;
+    assert_eq!(
+        archived["structuredContent"]["data"]["selectedVariation"]["edges"][0]["id"],
+        labels[0]
+    );
+    book = edit_playbook(
+        &origin,
+        &token,
+        &book,
+        json!({"variations":[{"action":"restore","id":a}]}),
+    )
+    .await;
+    let restored = tool(
+        &origin,
+        &token,
+        "get_playbooks",
+        json!({"mode":"detail","playbook_id":book["id"],"variation_id":a}),
+    )
+    .await;
+    let restored = &restored["structuredContent"]["data"];
+    assert_eq!(restored["assignable"], true);
+    assert_eq!(restored["selectedVariation"]["entryRules"], json!([]));
+    assert_eq!(restored["effective"]["entryRules"], json!([shared]));
+    assert_eq!(restored["selectedVariation"]["name"], "Breakout");
+    assert_eq!(restored["selectedVariation"]["position"], 1);
 }

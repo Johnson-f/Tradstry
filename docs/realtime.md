@@ -31,7 +31,7 @@ MCP writes use these same transactions. A confirmed plan link and its journal ri
 
 A new table that users can see needs a row in the migration's trigger list and, if it gets a new topic, a line in `TOPIC_KEYS`.
 
-Every change to a playbook's label links updates its parent in the same transaction. The parent triggers the refresh. A label merge also advances the affected journal entry versions. Notifications carry no rule text or notes.
+Every change to a playbook's base or variation label links, variation rules/order/archive state, or shared rules updates its parent in the same transaction. Read-only assignment previews roll back and emit no change. JOURNAL refreshes include the selected variation and effective checklist. The parent triggers the refresh. A label merge also advances the affected journal entry versions. Notifications carry no rule text or notes.
 
 ## Journal entries
 

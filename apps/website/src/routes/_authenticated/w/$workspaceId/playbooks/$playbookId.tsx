@@ -68,7 +68,6 @@ function Book({ book, workspaceId }: { book: Playbook; workspaceId: string }) {
   const [editing, setEditing] = useState(false)
   const write = useWritePlaybook()
   const close = () => setEditing(false)
-  if (editing) return <PlaybookEditor current={book} onClose={close} onSaved={close} />
   return (
     <>
       <header className="flex flex-wrap items-center justify-between gap-3">
@@ -125,6 +124,7 @@ function Book({ book, workspaceId }: { book: Playbook; workspaceId: string }) {
           <RulesAndNotes book={book} />
         </TabsContent>
       </Tabs>
+      {editing && <PlaybookEditor current={book} onClose={close} onSaved={close} />}
     </>
   )
 }
@@ -132,46 +132,48 @@ function Book({ book, workspaceId }: { book: Playbook; workspaceId: string }) {
 function RulesAndNotes({ book }: { book: Playbook }) {
   return (
     <div className="space-y-6">
-      <dl className="grid gap-5 md:grid-cols-2">
-        {(
-          [
-            ['Edges', Target, book.edges],
-            ['Entry tactics', MousePointer2, book.entryTactics],
-          ] as const
-        ).map(([title, Icon, labels]) => (
-          <div key={title} className="min-w-0 space-y-2.5">
-            <dt className="flex items-center gap-2 font-medium text-muted-foreground">
-              <Icon className="size-4" aria-hidden />
-              {title}
-            </dt>
-            <dd className="flex flex-wrap gap-1.5">
-              {labels.map((label) => (
-                <Badge
-                  key={label.id}
-                  variant="secondary"
-                  className="h-auto max-w-full rounded-md px-2.5 py-1 text-[13px] whitespace-normal [overflow-wrap:anywhere]"
-                >
-                  {label.color && (
-                    <span
-                      aria-hidden
-                      className="size-2 shrink-0 rounded-full"
-                      style={{ backgroundColor: label.color }}
-                    />
-                  )}
-                  {label.name}
-                  {label.archived && ' · Archived'}
-                </Badge>
-              ))}
-              {!labels.length && <span className="text-muted-foreground">None selected</span>}
-            </dd>
-          </div>
-        ))}
-      </dl>
+      {!book.variations?.length && (
+        <dl className="grid gap-5 md:grid-cols-2">
+          {(
+            [
+              ['Edges', Target, book.edges],
+              ['Entry tactics', MousePointer2, book.entryTactics],
+            ] as const
+          ).map(([title, Icon, labels]) => (
+            <div key={title} className="min-w-0 space-y-2.5">
+              <dt className="flex items-center gap-2 font-medium text-muted-foreground">
+                <Icon className="size-4" aria-hidden />
+                {title}
+              </dt>
+              <dd className="flex flex-wrap gap-1.5">
+                {labels.map((label) => (
+                  <Badge
+                    key={label.id}
+                    variant="secondary"
+                    className="h-auto max-w-full rounded-md px-2.5 py-1 text-[13px] whitespace-normal [overflow-wrap:anywhere]"
+                  >
+                    {label.color && (
+                      <span
+                        aria-hidden
+                        className="size-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: label.color }}
+                      />
+                    )}
+                    {label.name}
+                    {label.archived && ' · Archived'}
+                  </Badge>
+                ))}
+                {!labels.length && <span className="text-muted-foreground">None selected</span>}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
       <div className="grid gap-5 md:grid-cols-2">
         {(
           [
-            ['Entry rules', LogIn, book.entryRules],
-            ['Exit rules', LogOut, book.exitRules],
+            [book.variations?.length ? 'Shared entry rules' : 'Entry rules', LogIn, book.entryRules],
+            [book.variations?.length ? 'Shared exit rules' : 'Exit rules', LogOut, book.exitRules],
           ] as const
         ).map(([title, Icon, rules]) => (
           <Card key={title} className="min-w-0 gap-0 py-0 shadow-none">
@@ -200,6 +202,34 @@ function RulesAndNotes({ book }: { book: Playbook }) {
           </Card>
         ))}
       </div>
+      {!!book.variations?.length && (
+        <section className="space-y-4">
+          <h3 className="font-medium">Variations</h3>
+          {book.variations.map((v) => (
+            <div key={v.id} className="space-y-3 rounded-xl border p-4">
+              <h4 className="font-medium">
+                {v.name}
+                {v.archived ? ' · Archived' : ''}
+              </h4>
+              <p className="text-sm text-muted-foreground">
+                {[...v.edges, ...v.entryTactics].map((l) => l.name).join(' · ') || 'No labels'}
+              </p>
+              {(['entryRules', 'exitRules'] as const).map((section) => (
+                <div key={section}>
+                  <h5 className="text-sm font-medium">{section === 'entryRules' ? 'Entry rules' : 'Exit rules'}</h5>
+                  <ol className="list-decimal space-y-1 pl-5 text-sm">
+                    {v[section].map((rule) => (
+                      <li key={rule.id} className="break-words">
+                        {rule.text}
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              ))}
+            </div>
+          ))}
+        </section>
+      )}
       <Guidance book={book} />
     </div>
   )
@@ -257,6 +287,47 @@ function Overview({ workspaceId, id }: { workspaceId: string; id: string }) {
           </div>
         ))}
       </dl>
+      {!!row?.variations?.length && (
+        <section className="space-y-3">
+          <h2 className="text-lg font-semibold">Results by variation</h2>
+          <div className="overflow-x-auto rounded-xl border">
+            <table className="w-full text-left text-sm tabular-nums">
+              <thead className="bg-muted/40">
+                <tr>
+                  {['Variation', 'Closed trades', 'Net P&L', 'Win rate', 'Rule adherence'].map((title) => (
+                    <th key={title} className="whitespace-nowrap px-4 py-3 font-medium">
+                      {title}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {row.variations.map((v) => (
+                  <tr key={v.variationId ?? 'none'} className="border-t">
+                    <td className="px-4 py-3">
+                      {v.name}
+                      {v.archived ? ' · Archived' : ''}
+                    </td>
+                    <td className="px-4 py-3">{v.performance.closed}</td>
+                    <td className="px-4 py-3">
+                      <Pnl value={v.performance.net} />
+                    </td>
+                    <td className="px-4 py-3">
+                      {v.performance.winRate == null ? '—' : Math.round(Number(v.performance.winRate) * 100) + '%'}
+                    </td>
+                    <td className="px-4 py-3">
+                      {v.overall.followed + v.overall.broken
+                        ? Math.round((100 * v.overall.followed) / (v.overall.followed + v.overall.broken)) + '%'
+                        : '—'}
+                      <span className="ml-2 text-muted-foreground">({v.overallTrades} scored)</span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
       <section>
         <h2 className="mb-1 text-lg font-semibold">Rule adherence</h2>
         <p className="mb-4 text-sm text-muted-foreground">

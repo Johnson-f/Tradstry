@@ -48,7 +48,7 @@ export function LabelDot({ color }: { color: string | null }) {
 }
 
 const groupClass =
-  'flex min-h-10 w-full cursor-text flex-wrap items-center gap-1 rounded-lg border border-input bg-background px-2 py-1 text-sm transition-colors focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50 has-disabled:opacity-60 dark:bg-input/30'
+  'flex min-h-10 w-full cursor-text flex-wrap items-center gap-1 rounded-lg border border-input bg-background px-2 py-1 text-sm transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/20 has-disabled:opacity-60 dark:bg-input/30 dark:focus-within:ring-ring/35'
 const inputClass =
   'h-7 min-w-16 flex-1 border-0 bg-transparent px-1 text-sm outline-none placeholder:text-muted-foreground'
 

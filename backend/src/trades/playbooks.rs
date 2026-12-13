@@ -11,6 +11,11 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool, types::Json};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
+mod assignment;
+mod variations;
+pub(crate) use assignment::effective;
+pub use assignment::{AssignmentPreview, preview};
+pub use variations::{Variation, VariationInput, VariationRef};
 type Result<T> = std::result::Result<T, TradeError>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, SimpleObject, InputObject)]
@@ -31,10 +36,22 @@ pub struct Playbook {
     pub entry_rules: Vec<PlaybookRule>,
     pub exit_rules: Vec<PlaybookRule>,
     pub notes: Value,
+    #[serde(default)]
+    pub variations: Vec<Variation>,
+    #[serde(default)]
+    pub variation: Option<VariationRef>,
+    #[serde(default)]
+    pub format_version: i32,
+    #[serde(default)]
+    pub shared_entry_rule_ids: Vec<ID>,
+    #[serde(default)]
+    pub shared_exit_rule_ids: Vec<ID>,
 }
 
 #[derive(Debug, Clone, SimpleObject, Deserialize, Serialize)]
 pub struct PlaybookRef {
+    #[serde(default)]
+    pub variation: Option<VariationRef>,
     pub id: ID,
     pub name: String,
     pub version: i32,
@@ -43,6 +60,7 @@ pub struct PlaybookRef {
 
 #[derive(InputObject)]
 pub struct PlaybookInput {
+    pub variations: Option<Vec<VariationInput>>,
     pub name: String,
     #[graphql(default)]
     pub edge_ids: Vec<ID>,
@@ -68,6 +86,7 @@ pub async fn list(pool: &PgPool, user: Uuid, archived: bool) -> Result<Vec<Playb
     Ok(rows
         .into_iter()
         .map(|(id, name, version, archived)| PlaybookRef {
+            variation: None,
             id: ID(id.to_string()),
             name,
             version,
@@ -77,7 +96,7 @@ pub async fn list(pool: &PgPool, user: Uuid, archived: bool) -> Result<Vec<Playb
 }
 
 pub async fn get(conn: &mut PgConnection, user: Uuid, id: Uuid) -> Result<Playbook> {
-    let Json(book) = sqlx::query_scalar::<_, Json<Playbook>>(
+    let Json(mut book) = sqlx::query_scalar::<_, Json<Playbook>>(
         "SELECT jsonb_build_object(
             'id', p.id, 'name', p.name, 'version', p.record_version, 'archived', p.archived_at IS NOT NULL,
             'entry_rules', p.entry_rules, 'exit_rules', p.exit_rules, 'notes', p.notes,
@@ -92,7 +111,8 @@ pub async fn get(conn: &mut PgConnection, user: Uuid, id: Uuid) -> Result<Playbo
             FROM playbook_labels x JOIN journal_labels l ON l.id = x.label_id
          ) labels ON labels.playbook_id = p.id
          WHERE p.user_id = $1 AND p.id = $2 GROUP BY p.id",
-    ).bind(user).bind(id).fetch_optional(conn).await?.ok_or(TradeError::NotFound)?;
+    ).bind(user).bind(id).fetch_optional(&mut *conn).await?.ok_or(TradeError::NotFound)?;
+    book.variations = variations::list(conn, user, id).await?;
     Ok(book)
 }
 
@@ -109,7 +129,10 @@ fn validate(input: &mut PlaybookInput) -> Result<()> {
     if !(1..=100).contains(&input.name.chars().count()) {
         return invalid("INVALID_PLAYBOOK", "Enter a name up to 100 characters.");
     }
-    if input.entry_rules.is_empty() && input.exit_rules.is_empty() {
+    if input.variations.as_ref().is_none_or(Vec::is_empty)
+        && input.entry_rules.is_empty()
+        && input.exit_rules.is_empty()
+    {
         return invalid("INVALID_PLAYBOOK", "Add an entry or exit rule.");
     }
     if input.entry_rules.len() > 50 || input.exit_rules.len() > 50 {
@@ -150,10 +173,12 @@ fn write_error(e: sqlx::Error) -> TradeError {
     if let sqlx::Error::Database(db) = &e
         && db.is_unique_violation()
     {
-        if db.constraint() == Some("active_playbook_name") {
+        if db.constraint() == Some("active_playbook_name")
+            || db.constraint() == Some("active_variation_name")
+        {
             return TradeError::Invalid(
                 "PLAYBOOK_EXISTS",
-                "An active playbook already has that name.".into(),
+                "An active playbook or variation already has that name.".into(),
             );
         }
         return TradeError::Conflict;
@@ -197,6 +222,16 @@ pub(crate) async fn write_in(
             ).bind(id).bind(user).bind(archived).execute(&mut *conn).await.map_err(write_error)?;
         }
         Write::Create(mut input) | Write::Edit(_, mut input) => {
+            let variation_updates = input.variations.clone();
+            let existing = if create {
+                vec![]
+            } else {
+                variations::list(conn, user, id).await?
+            };
+            let final_variations = variations::merge(existing, variation_updates.as_deref())?;
+            variations::validate(&mut input, &final_variations)?;
+            // Validation must consider existing variations when older callers omit that field.
+            input.variations = Some(final_variations.clone());
             validate(&mut input)?;
             let statement = if create {
                 "INSERT INTO playbooks(id,user_id,name,entry_rules,exit_rules,notes) VALUES($1,$2,$3,$4,$5,$6)"
@@ -213,6 +248,9 @@ pub(crate) async fn write_in(
                 .execute(&mut *conn)
                 .await
                 .map_err(write_error)?;
+            if let Some(updates) = &variation_updates {
+                variations::save(conn, user, id, updates).await?;
+            }
             for (ids, kind) in [
                 (input.edge_ids, "edge"),
                 (input.entry_tactic_ids, "entry_tactic"),
@@ -271,6 +309,7 @@ pub enum PlaybookAction {
 
 #[derive(Debug, Clone, InputObject)]
 pub struct PlaybookChange {
+    pub(crate) variation_id: Option<ID>,
     pub(crate) action: PlaybookAction,
     pub(crate) id: ID,
     pub(crate) version: Option<i32>,
@@ -396,6 +435,25 @@ fn add_defaults(
     Ok(())
 }
 
+fn validate_change(change: &PlaybookChange) -> Result<()> {
+    let has_defaults = change.edge_ids.is_some() || change.entry_tactic_ids.is_some();
+    let valid = match change.action {
+        PlaybookAction::Apply => change.answers.is_none() && change.version.is_some(),
+        PlaybookAction::Answer => !has_defaults && change.answers.is_some(),
+        PlaybookAction::Clear => {
+            !has_defaults
+                && change.version.is_none()
+                && change.answers.is_none()
+                && change.variation_id.is_none()
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        invalid("INVALID_PLAYBOOK", "Invalid playbook change.")
+    }
+}
+
 fn stale<T>() -> Result<T> {
     invalid(
         "PLAYBOOK_CHANGED",
@@ -411,6 +469,7 @@ pub(super) async fn change(
     change: &PlaybookChange,
     chosen: &mut [(Vec<Uuid>, LabelKind)],
 ) -> Result<()> {
+    validate_change(change)?;
     let id = uuid(&change.id)?;
     let current: Option<Uuid> =
         sqlx::query_scalar("SELECT playbook_id FROM trade_annotations WHERE id=$1 AND user_id=$2")
@@ -420,50 +479,27 @@ pub(super) async fn change(
             .await?;
     let has_defaults = change.edge_ids.is_some() || change.entry_tactic_ids.is_some();
     match change.action {
-        PlaybookAction::Apply if change.answers.is_none() && change.version.is_some() => {
-            if current == Some(id) {
-                return Ok(());
-            }
-            let allowed: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM trade_annotations a
-                 JOIN trades t ON t.user_id = a.user_id AND t.id = a.trade_id
-                 WHERE a.id = $1 AND t.parent_id IS NULL)",
-            )
-            .bind(annotation)
-            .fetch_one(&mut *conn)
-            .await?;
+        PlaybookAction::Apply | PlaybookAction::Clear => {
+            let allowed:bool=sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM trade_annotations a JOIN trades t ON t.user_id=a.user_id AND t.id=a.trade_id
+                WHERE a.id=$1 AND a.user_id=$2 AND t.parent_id IS NULL)"
+            ).bind(annotation).bind(user).fetch_one(&mut *conn).await?;
             if !allowed {
                 return invalid("INVALID_TRADE", "Apply a playbook to the whole trade.");
             }
-            let book = get(conn, user, id).await?;
-            if book.archived || Some(book.version) != change.version {
-                return stale();
+            let p = assignment::prepare(conn, user, Some(annotation), change, chosen).await?;
+            if p.unchanged {
+                return Ok(());
             }
-            for (ids, kind) in chosen {
-                match kind {
-                    LabelKind::Edge => add_defaults(ids, &book.edges, change.edge_ids.as_deref())?,
-                    LabelKind::EntryTactic => {
-                        add_defaults(ids, &book.entry_tactics, change.entry_tactic_ids.as_deref())?
-                    }
-                    _ => {}
-                }
-            }
-            sqlx::query("UPDATE trade_annotations SET playbook_id=$2, playbook_snapshot=$3,playbook_answers='{}' WHERE id=$1")
-                .bind(annotation).bind(id).bind(Json(book)).execute(conn).await?;
-        }
-        PlaybookAction::Clear
-            if !has_defaults && change.version.is_none() && change.answers.is_none() =>
-        {
-            if current != Some(id) {
-                return Err(TradeError::Conflict);
-            }
-            sqlx::query(
-                "UPDATE trade_annotations SET playbook_id = NULL, playbook_snapshot = NULL,
-                    playbook_answers = NULL WHERE id = $1",
-            )
-            .bind(annotation)
-            .execute(conn)
-            .await?;
+            let variation = p
+                .snapshot
+                .as_ref()
+                .and_then(|b| b.variation.as_ref())
+                .map(|v| uuid(&v.id))
+                .transpose()?;
+            let book_id = p.snapshot.as_ref().map(|b| uuid(&b.id)).transpose()?;
+            sqlx::query("UPDATE trade_annotations SET playbook_id=$2,playbook_snapshot=$3,playbook_answers=CASE WHEN $2::uuid IS NULL THEN NULL ELSE '{}'::jsonb END,playbook_variation_id=$4,playbook_added_labels=$5 WHERE id=$1")
+                .bind(annotation).bind(book_id).bind(p.snapshot.map(Json)).bind(variation).bind(p.provenance.map(Json)).execute(conn).await?;
         }
         PlaybookAction::Answer if !has_defaults && change.answers.is_some() => {
             if current != Some(id) {
@@ -475,6 +511,13 @@ pub(super) async fn change(
             .bind(annotation)
             .fetch_one(&mut *conn)
             .await?;
+            if change
+                .variation_id
+                .as_ref()
+                .is_some_and(|v| snapshot.variation.as_ref().map(|s| &s.id) != Some(v))
+            {
+                return Err(TradeError::Conflict);
+            }
             if Some(snapshot.version) != change.version {
                 return Err(TradeError::Conflict);
             }
@@ -499,6 +542,36 @@ pub(super) async fn change(
                 .await?;
         }
         _ => return invalid("INVALID_PLAYBOOK", "Invalid playbook change."),
+    }
+    Ok(())
+}
+pub(crate) async fn merge_provenance(
+    conn: &mut PgConnection,
+    user: Uuid,
+    from: Uuid,
+    into: Uuid,
+) -> Result<()> {
+    let rows=sqlx::query_as::<_,(Uuid,Json<assignment::AddedLabels>,bool)>(
+        "SELECT a.id,a.playbook_added_labels,
+            EXISTS(SELECT 1 FROM trade_annotation_labels x WHERE x.annotation_id=a.id AND x.label_id=$3)
+         FROM trade_annotations a WHERE a.user_id=$1 AND a.playbook_added_labels IS NOT NULL
+           AND EXISTS(SELECT 1 FROM trade_annotation_labels x WHERE x.annotation_id=a.id AND x.label_id=$2)"
+    ).bind(user).bind(from).bind(into).fetch_all(&mut *conn).await?;
+    for (key, Json(mut owned), target_exists) in rows {
+        for ids in [&mut owned.edges, &mut owned.entry_tactics] {
+            let source_owned = ids.contains(&from);
+            let target_owned = ids.contains(&into);
+            let independent = !source_owned || (target_exists && !target_owned);
+            ids.retain(|id| *id != from && (!independent || *id != into));
+            if source_owned && !independent && !ids.contains(&into) {
+                ids.push(into);
+            }
+        }
+        sqlx::query("UPDATE trade_annotations SET playbook_added_labels=$2 WHERE id=$1")
+            .bind(key)
+            .bind(Json(owned))
+            .execute(&mut *conn)
+            .await?;
     }
     Ok(())
 }

@@ -10,6 +10,19 @@ pub struct PlaybookQuery;
 
 #[Object]
 impl PlaybookQuery {
+    async fn playbook_assignment_preview(
+        &self,
+        ctx: &Context<'_>,
+        workspace_id: ID,
+        trade_id: ID,
+        expected_version: Option<i32>,
+        change: playbooks::PlaybookChange,
+    ) -> Result<playbooks::AssignmentPreview> {
+        let (pool, user, workspace) = super::trades::context(ctx, &workspace_id).await?;
+        playbooks::preview(&pool, user, workspace, &trade_id, expected_version, &change)
+            .await
+            .map_err(trade_error)
+    }
     async fn playbook_stats(
         &self,
         ctx: &Context<'_>,

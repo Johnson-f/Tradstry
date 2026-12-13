@@ -76,7 +76,10 @@ pub struct LabelInput {
 const LABEL_SELECT: &str =
     "SELECT l.id, l.kind, l.name, l.description, l.color, l.position, l.archived_at, l.updated_at,
     (SELECT count(*) FROM trade_annotation_labels x WHERE x.label_id = l.id) AS trade_count,
-    (SELECT count(*) FROM playbook_labels x WHERE x.label_id = l.id) AS playbook_count
+    (SELECT count(DISTINCT playbook_id) FROM (
+        SELECT playbook_id FROM playbook_labels WHERE label_id=l.id
+        UNION SELECT playbook_id FROM playbook_variation_labels WHERE label_id=l.id
+    ) used) AS playbook_count
     FROM journal_labels l";
 
 fn invalid<T>(code: &'static str, message: impl Into<String>) -> Result<T> {
@@ -313,6 +316,7 @@ pub async fn merge(pool: &PgPool, user_id: Uuid, from: Uuid, into: Uuid) -> Resu
             "Only labels of the same kind can be merged",
         );
     }
+    super::playbooks::merge_provenance(&mut tx, user_id, from, into).await?;
     sqlx::query(
         "UPDATE trade_annotations SET record_version=record_version+1, updated_at=now()
         WHERE id IN (SELECT annotation_id FROM trade_annotation_labels WHERE label_id=$1)",
@@ -322,11 +326,19 @@ pub async fn merge(pool: &PgPool, user_id: Uuid, from: Uuid, into: Uuid) -> Resu
     .await?;
     sqlx::query(
         "UPDATE playbooks SET record_version=record_version+1, updated_at=now()
-        WHERE id IN (SELECT playbook_id FROM playbook_labels WHERE label_id=$1)",
+        WHERE id IN (SELECT playbook_id FROM playbook_labels WHERE label_id=$1
+            UNION SELECT playbook_id FROM playbook_variation_labels WHERE label_id=$1)",
     )
     .bind(from)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("INSERT INTO playbook_variation_labels(user_id,playbook_id,variation_id,label_id,kind)
+        SELECT user_id,playbook_id,variation_id,$2,kind FROM playbook_variation_labels WHERE label_id=$1 ON CONFLICT DO NOTHING")
+        .bind(from).bind(into).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM playbook_variation_labels WHERE label_id=$1")
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("INSERT INTO playbook_labels(user_id,playbook_id,label_id,kind)
         SELECT user_id,playbook_id,$2,kind FROM playbook_labels WHERE label_id=$1 ON CONFLICT DO NOTHING")
         .bind(from).bind(into).execute(&mut *tx).await?;

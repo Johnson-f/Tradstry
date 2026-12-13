@@ -909,3 +909,382 @@ async fn writes_announce_one_change_per_workspace_not_per_row(pool: PgPool) {
         payloads.len()
     );
 }
+#[sqlx::test]
+async fn variations_apply_only_selected_rules_and_preserve_independent_labels(pool: PgPool) {
+    let me = session("variations");
+    let w = manual_workspace(&pool, &me).await;
+    let mut edges = Vec::new();
+    for name in ["Volume", "Strength", "Independent", "High volume"] {
+        edges.push(
+            data(
+                &pool,
+                &me,
+                "mutation($n:String!){createJournalLabel(kind:EDGE,input:{name:$n}){id}}",
+                json!({"n":name}),
+            )
+            .await["createJournalLabel"]["id"]
+                .clone(),
+        );
+    }
+    let book = tradstry::db::new_id();
+    let mut tactics = Vec::new();
+    for name in ["Retest", "Higher low"] {
+        tactics.push(
+            data(
+                &pool,
+                &me,
+                "mutation($n:String!){createJournalLabel(kind:ENTRY_TACTIC,input:{name:$n}){id}}",
+                json!({"n":name}),
+            )
+            .await["createJournalLabel"]["id"]
+                .clone(),
+        );
+    }
+    let breakout = tradstry::db::new_id();
+    let pullback = tradstry::db::new_id();
+    let rule = |text: &str| json!({"id":tradstry::db::new_id(),"text":text});
+    let input = json!({
+        "name":"Opening range","entryRules":[rule("Shared one"),rule("Shared two")],"exitRules":[rule("Shared exit")],
+        "variations":[
+            {"id":breakout,"create":true,"name":"Breakout","edgeIds":[edges[0]],"entryRules":[rule("Breakout only")]},
+            {"id":pullback,"create":true,"name":"Pullback","edgeIds":[edges[1],edges[3]],"entryTacticIds":tactics,"entryRules":[rule("Pullback one"),rule("Pullback two")]}
+        ]
+    });
+    let created=data(&pool,&me,"mutation($id:ID!,$i:PlaybookInput!){createPlaybook(id:$id,input:$i){version variations{id name}}}",json!({"id":book,"i":input})).await;
+    assert_eq!(
+        created["createPlaybook"]["variations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    data(
+        &pool,
+        &me,
+        ADD_FILL,
+        json!({"w":w,"input":fill("BUY","10","100","2026-01-02T15:00:00Z")}),
+    )
+    .await;
+    let trade = data(&pool, &me, TRADES, json!({"w":w})).await["trades"]["items"][0]["id"].clone();
+    let save = "mutation($w:ID!,$t:ID!,$v:Int,$i:TradeAnnotationInput!){saveTradeAnnotation(workspaceId:$w,tradeId:$t,expectedVersion:$v,input:$i){version notes edges{id} entryTactics{id} initialStop playbook{variation{id name}} playbookReview{snapshot{entryRules{id text} exitRules{id text} sharedEntryRuleIds} overall{total pending followed}}}}";
+    data(&pool,&me,save,json!({"w":w,"t":trade,"i":{"edgeIds":[edges[2]],"notes":NoteDocument::from("Keep my note").0,"initialStop":"95"}})).await;
+    let preview = "query($w:ID!,$t:ID!,$c:PlaybookChange!){playbookAssignmentPreview(workspaceId:$w,tradeId:$t,expectedVersion:1,change:$c){snapshot{entryRules{text} exitRules{text} variation{name}} addedLabels{name} removedLabels{name} answersToClear}}";
+    let choice = json!({"action":"APPLY","id":book,"version":1,"variationId":pullback,"edgeIds":[edges[1],edges[3]],"entryTacticIds":tactics});
+    let shown = data(&pool, &me, preview, json!({"w":w,"t":trade,"c":choice})).await;
+    assert_eq!(
+        shown["playbookAssignmentPreview"]["snapshot"]["entryRules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    let missing=gql(&pool,&me,save,json!({"w":w,"t":trade,"v":1,"i":{"playbookChange":{"action":"APPLY","id":book,"version":1}}})).await;
+    assert_eq!(code(&missing).as_deref(), Some("VARIATION_REQUIRED"));
+    let saved=data(&pool,&me,save,json!({"w":w,"t":trade,"v":1,"i":{"edgeIds":[edges[2]],"notes":NoteDocument::from("Keep my note").0,"initialStop":"95","playbookChange":choice}})).await;
+    let row = &saved["saveTradeAnnotation"];
+    assert_eq!(row["version"], 2);
+    assert_eq!(row["playbook"]["variation"]["id"], pullback.to_string());
+    assert_eq!(row["playbookReview"]["overall"]["total"], 5);
+    assert_eq!(row["playbookReview"]["overall"]["pending"], 5);
+    assert_eq!(row["edges"].as_array().unwrap().len(), 3);
+    assert_eq!(row["entryTactics"].as_array().unwrap().len(), 2);
+    let other = json!({"action":"APPLY","id":book,"version":1,"variationId":breakout,"edgeIds":[edges[0]],"entryTacticIds":[]});
+    let switched=data(&pool,&me,save,json!({"w":w,"t":trade,"v":2,"i":{"edgeIds":[edges[1],edges[2],edges[3]],"entryTacticIds":tactics,"notes":NoteDocument::from("Keep my note").0,"initialStop":"95","playbookChange":other}})).await;
+    let row = &switched["saveTradeAnnotation"];
+    assert!(
+        row["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l["id"] != edges[1])
+    );
+    assert!(
+        row["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["id"] == edges[2])
+    );
+    assert_eq!(row["initialStop"], "95");
+    assert_eq!(row["playbookReview"]["overall"]["total"], 4);
+    assert_eq!(row["entryTactics"], json!([]));
+}
+#[sqlx::test]
+async fn variations_keep_legacy_history_and_reconcile_performance_and_label_merges(pool: PgPool) {
+    let me = session("variation-history");
+    let w = manual_workspace(&pool, &me).await;
+    let id = tradstry::db::new_id();
+    let edge = data(
+        &pool,
+        &me,
+        "mutation{createJournalLabel(kind:EDGE,input:{name:\"Volume\"}){id}}",
+        json!({}),
+    )
+    .await["createJournalLabel"]["id"]
+        .clone();
+    let independent = data(
+        &pool,
+        &me,
+        "mutation{createJournalLabel(kind:EDGE,input:{name:\"Independent\"}){id}}",
+        json!({}),
+    )
+    .await["createJournalLabel"]["id"]
+        .clone();
+    let rule = tradstry::db::new_id();
+    let base =
+        json!({"name":"Range","edgeIds":[edge],"entryRules":[{"id":rule,"text":"Shared rule"}]});
+    data(
+        &pool,
+        &me,
+        "mutation($id:ID!,$i:PlaybookInput!){createPlaybook(id:$id,input:$i){id}}",
+        json!({"id":id,"i":base}),
+    )
+    .await;
+    for (i, exit) in [(2, "110"), (3, "95"), (4, "105")] {
+        for (side, price, hour) in [("BUY", "100", 15), ("SELL", exit, 16)] {
+            data(&pool,&me,ADD_FILL,json!({"w":w,"input":fill(side,"1",price,&format!("2026-01-{i:02}T{hour}:00:00Z"))})).await;
+        }
+    }
+    let trades = data(&pool, &me, TRADES, json!({"w":w})).await;
+    let ts = trades["trades"]["items"].as_array().unwrap();
+    let save = "mutation($w:ID!,$t:ID!,$v:Int,$i:TradeAnnotationInput!){saveTradeAnnotation(workspaceId:$w,tradeId:$t,expectedVersion:$v,input:$i){version edges{id} playbookReview{snapshot{entryRules{id text} variation{id}} overall{followed pending}}}}";
+    data(&pool,&me,save,json!({"w":w,"t":ts[0]["id"],"i":{"playbookChange":{"action":"APPLY","id":id,"version":1,"edgeIds":[edge]}}})).await;
+    sqlx::query("UPDATE trade_annotations SET playbook_added_labels=NULL,playbook_snapshot=playbook_snapshot-'format_version'-'variation'-'variations'-'shared_entry_rule_ids'-'shared_exit_rule_ids' WHERE trade_id=$1")
+        .bind(ts[0]["id"].as_str().unwrap()).execute(&pool).await.unwrap();
+    let original: Value =
+        sqlx::query_scalar("SELECT playbook_snapshot FROM trade_annotations WHERE trade_id=$1")
+            .bind(ts[0]["id"].as_str().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let a = tradstry::db::new_id();
+    let b = tradstry::db::new_id();
+    let update = "mutation($id:ID!,$v:Int!,$i:PlaybookInput!){updatePlaybook(id:$id,expectedVersion:$v,input:$i){version variations{id archived}}}";
+    let conversion = json!({"name":"Range","entryRules":[{"id":rule,"text":"Shared rule"}],"variations":[
+        {"id":a,"create":true,"name":"Breakout","edgeIds":[edge]},
+        {"id":b,"create":true,"name":"Pullback","edgeIds":[independent]}
+    ]});
+    data(&pool, &me, update, json!({"id":id,"v":1,"i":conversion})).await;
+    let unchanged: Value =
+        sqlx::query_scalar("SELECT playbook_snapshot FROM trade_annotations WHERE trade_id=$1")
+            .bind(ts[0]["id"].as_str().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        original, unchanged,
+        "conversion must not rewrite saved history"
+    );
+    for (t, variation, label) in [(&ts[1], a, &edge), (&ts[2], b, &independent)] {
+        data(&pool,&me,save,json!({"w":w,"t":t["id"],"i":{"edgeIds":[independent],"playbookChange":{"action":"APPLY","id":id,"version":2,"variationId":variation,"edgeIds":[label]}}})).await;
+        data(&pool,&me,save,json!({"w":w,"t":t["id"],"v":1,"i":{"edgeIds":[independent,label],"playbookChange":{"action":"ANSWER","id":id,"version":2,"answers":[{"ruleId":rule,"state":"FOLLOWED"}]}}})).await;
+    }
+    let report = "query($w:ID!){playbookStats(workspaceId:$w){closed net variations{variationId name performance{closed net} overall{followed}}}}";
+    let stats = data(&pool, &me, report, json!({"w":w})).await;
+    let row = &stats["playbookStats"][0];
+    assert_eq!(row["closed"], 3);
+    assert_eq!(row["net"], "4.00");
+    assert_eq!(row["variations"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        row["variations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["performance"]["closed"].as_i64().unwrap())
+            .sum::<i64>(),
+        3
+    );
+
+    // Both defaults and provenance move, but a pre-existing merge target stays independent.
+    let merged = data(
+        &pool,
+        &me,
+        "mutation($a:ID!,$b:ID!){mergeJournalLabels(fromId:$a,intoId:$b){playbookCount}}",
+        json!({"a":edge,"b":independent}),
+    )
+    .await;
+    assert_eq!(merged["mergeJournalLabels"]["playbookCount"], 1);
+    let current: i32 =
+        sqlx::query_scalar("SELECT record_version FROM trade_annotations WHERE trade_id=$1")
+            .bind(ts[1]["id"].as_str().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let cleared=data(&pool,&me,save,json!({"w":w,"t":ts[1]["id"],"v":current,"i":{"edgeIds":[independent],"playbookChange":{"action":"CLEAR","id":id}}})).await;
+    assert_eq!(
+        cleared["saveTradeAnnotation"]["edges"],
+        json!([{"id":independent}])
+    );
+
+    let old_writer=sqlx::query("UPDATE trade_annotations SET playbook_id=$2,playbook_snapshot=$3,playbook_answers='{}' WHERE trade_id=$1")
+        .bind(ts[1]["id"].as_str().unwrap()).bind(id).bind(&original).execute(&pool).await;
+    assert!(
+        old_writer.is_err(),
+        "old writers must not apply only shared rules after conversion"
+    );
+
+    // An old client can still update an existing legacy review without replacing its snapshot.
+    let v: i32 =
+        sqlx::query_scalar("SELECT record_version FROM trade_annotations WHERE trade_id=$1")
+            .bind(ts[0]["id"].as_str().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    data(&pool,&me,save,json!({"w":w,"t":ts[0]["id"],"v":v,"i":{"playbookChange":{"action":"ANSWER","id":id,"version":1,"answers":[{"ruleId":rule,"state":"BROKEN"}]}}})).await;
+    let forbidden = gql(
+        &pool,
+        &session("foreign-variation"),
+        "query($id:ID!){playbook(id:$id){variations{id}}}",
+        json!({"id":id}),
+    )
+    .await;
+    assert_eq!(code(&forbidden).as_deref(), Some("NOT_FOUND"));
+}
+#[sqlx::test]
+async fn variation_catalog_edits_are_atomic_and_keep_archived_choices(pool: PgPool) {
+    let me = session("variation-catalog");
+    let w = manual_workspace(&pool, &me).await;
+    let id = tradstry::db::new_id();
+    let rule = json!({"id":tradstry::db::new_id(),"text":"Shared rule"});
+    let edge = data(
+        &pool,
+        &me,
+        "mutation{createJournalLabel(kind:EDGE,input:{name:\"Volume\"}){id}}",
+        json!({}),
+    )
+    .await["createJournalLabel"]["id"]
+        .clone();
+    let base = json!({"name":"Range","entryRules":[rule],"edgeIds":[edge]});
+    let create = "mutation($id:ID!,$i:PlaybookInput!){createPlaybook(id:$id,input:$i){version}}";
+    let edit = "mutation($id:ID!,$v:Int!,$i:PlaybookInput!){updatePlaybook(id:$id,expectedVersion:$v,input:$i){version variations{id name archived position}}}";
+    let read = "query($id:ID!){playbook(id:$id){version edges{id} variations{id archived}}}";
+    data(&pool, &me, create, json!({"id":id,"i":base})).await;
+    let a = tradstry::db::new_id();
+    let b = tradstry::db::new_id();
+    let input = json!({"name":"Range","entryRules":[rule],"variations":[
+        {"id":a,"create":true,"name":"Breakout","edgeIds":[edge]},
+        {"id":b,"create":true,"name":"Pullback"}
+    ]});
+    let mut bad = input.clone();
+    bad["variations"][1]["entryRules"] = json!([rule]);
+    let rejected = gql(&pool, &me, edit, json!({"id":id,"v":1,"i":bad})).await;
+    assert_eq!(
+        code(&rejected).as_deref(),
+        Some("INVALID_RULE"),
+        "{:?}",
+        rejected.errors
+    );
+    let before = data(&pool, &me, read, json!({"id":id})).await;
+    assert_eq!(before["playbook"]["version"], 1);
+    assert_eq!(before["playbook"]["edges"], json!([{"id":edge}]));
+    assert_eq!(before["playbook"]["variations"], json!([]));
+    let (one, two) = tokio::join!(
+        gql(&pool, &me, edit, json!({"id":id,"v":1,"i":input})),
+        gql(&pool, &me, edit, json!({"id":id,"v":1,"i":input}))
+    );
+    assert_eq!(
+        [one.errors.is_empty(), two.errors.is_empty()]
+            .into_iter()
+            .filter(|x| *x)
+            .count(),
+        1
+    );
+    assert!([code(&one), code(&two)].contains(&Some("CONFLICT".into())));
+    let patch = json!({"name":"Range","entryRules":[rule],"variations":[{"id":a,"name":"Breakout","archived":true,"edgeIds":[edge]}]});
+    let archived = data(&pool, &me, edit, json!({"id":id,"v":2,"i":patch})).await;
+    assert_eq!(
+        archived["updatePlaybook"]["variations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "omission preserves Pullback"
+    );
+    data(
+        &pool,
+        &me,
+        ADD_FILL,
+        json!({"w":w,"input":fill("BUY","1","100","2026-01-02T15:00:00Z")}),
+    )
+    .await;
+    let t = data(&pool, &me, TRADES, json!({"w":w})).await["trades"]["items"][0]["id"].clone();
+    let apply = "mutation($w:ID!,$t:ID!,$v:Int,$c:PlaybookChange!){saveTradeAnnotation(workspaceId:$w,tradeId:$t,expectedVersion:$v,input:{playbookChange:$c}){playbook{variation{id}}}}";
+    for choice in [a, tradstry::db::new_id()] {
+        let no = gql(
+            &pool,
+            &me,
+            apply,
+            json!({"w":w,"t":t,"c":{"action":"APPLY","id":id,"version":3,"variationId":choice}}),
+        )
+        .await;
+        assert_eq!(code(&no).as_deref(), Some("INVALID_VARIATION"));
+    }
+    let sole=data(&pool,&me,apply,json!({"w":w,"t":t,"c":{"action":"APPLY","id":id,"version":3,"edgeIds":[],"entryTacticIds":[]}})).await;
+    assert_eq!(
+        sole["saveTradeAnnotation"]["playbook"]["variation"]["id"],
+        b.to_string()
+    );
+    let mut restore = patch.clone();
+    restore["variations"][0]["archived"] = json!(false);
+    restore["variations"][0]["position"] = json!(5);
+    data(&pool, &me, edit, json!({"id":id,"v":3,"i":restore})).await;
+    let mut duplicate = restore.clone();
+    duplicate["variations"][0]["name"] = json!("pullback");
+    assert_eq!(
+        code(&gql(&pool, &me, edit, json!({"id":id,"v":4,"i":duplicate})).await).as_deref(),
+        Some("INVALID_VARIATION")
+    );
+    let mut excessive = restore.clone();
+    excessive["entryRules"] = json!(
+        (0..50)
+            .map(|n| json!({"id":tradstry::db::new_id(),"text":format!("Shared {n}")}))
+            .collect::<Vec<_>>()
+    );
+    excessive["variations"][0]["entryRules"] =
+        json!([{"id":tradstry::db::new_id(),"text":"One too many"}]);
+    assert_eq!(
+        code(&gql(&pool, &me, edit, json!({"id":id,"v":4,"i":excessive})).await).as_deref(),
+        Some("INVALID_VARIATION")
+    );
+    let all_archived = json!({"name":"Range","entryRules":[rule],"variations":[
+        {"id":a,"name":"Breakout","archived":true,"edgeIds":[edge]},
+        {"id":b,"name":"Pullback","archived":true}
+    ]});
+    data(&pool, &me, edit, json!({"id":id,"v":4,"i":all_archived})).await;
+    let missing = gql(
+        &pool,
+        &me,
+        apply,
+        json!({"w":w,"t":t,"v":1,"c":{"action":"APPLY","id":id,"version":5}}),
+    )
+    .await;
+    assert_eq!(code(&missing).as_deref(), Some("VARIATION_REQUIRED"));
+    let user: uuid::Uuid = sqlx::query_scalar("SELECT user_id FROM playbooks WHERE id=$1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM workspaces WHERE id=$1::text::uuid")
+        .bind(w)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_variations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2, "workspace deletion keeps user-wide definitions");
+    sqlx::query("DELETE FROM users WHERE id=$1")
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_variation_labels")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "account deletion cascades through both ownership paths"
+    );
+}

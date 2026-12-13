@@ -76,6 +76,9 @@ pub enum Sort {
 pub struct Search {
     pub label_kind: Option<LabelKind>,
     pub playbook_id: Option<String>,
+    /// A variation ID, including archived variations, or "none" for trades
+    /// assigned a playbook without a variation. Omit to include every choice.
+    pub variation_id: Option<String>,
     pub review_status: Option<ReviewStatus>,
     #[serde(default)]
     pub date_basis: Basis,
@@ -129,7 +132,7 @@ enum Query {
 
 #[tool_router(router=get_trades_router,vis="pub(super)")]
 impl TradstryMcp {
-    /// Search trades by symbol, label, dates and outcome. Use detail for a saved checklist, fills, note and risk, positions for holdings, review_queue for a New York day. Ask which trade and playbook. Ask about unanswered rules. After each save or skip refresh the queue with skip_ids.
+    /// Search trades by symbol, label, dates, outcome, playbook or variation. Use variation_id="none" for assigned playbooks without a variation; unassigned trades use review_status="unassigned". Use detail for a saved checklist, fills, note and risk, positions for holdings, review_queue for a New York day. Ask which trade, playbook and variation. Ask about unanswered rules. After each save or skip refresh the queue with skip_ids.
     #[tool(name="get_trades",meta=reads(),annotations(title="Read trades and review queue",read_only_hint=true,destructive_hint=false,open_world_hint=false))]
     async fn get_trades(
         &self,
@@ -295,6 +298,17 @@ impl TradstryMcp {
             q.push(") activity ON activity.last_at IS NOT NULL");
         }
         read::push_filters(&mut q, user, w, &filter);
+        if let Some(variation) = args.variation_id.as_deref() {
+            if variation == "none" {
+                q.push(" AND a.playbook_id IS NOT NULL AND a.playbook_variation_id IS NULL");
+            } else {
+                let key = match operations::id(variation) {
+                    Ok(key) => key,
+                    Err(e) => return Ok(operations::failure(e)),
+                };
+                q.push(" AND a.playbook_variation_id = ").push_bind(key);
+            }
+        }
         if matches!(args.date_basis, Basis::Closed) {
             q.push(" AND t.closed_at IS NOT NULL");
         }
@@ -374,6 +388,7 @@ impl TradstryMcp {
             .collect::<Vec<_>>();
         data["workspaceId"] = json!(w);
         data["dateBasis"] = json!(args.date_basis);
+        data["variationFilter"] = json!(args.variation_id);
         data["from"] = json!(from);
         data["toExclusive"] = json!(to);
         if queue {

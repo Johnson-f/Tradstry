@@ -34,6 +34,10 @@ test('autosave preserves edits during writes, flushes navigation, and recovers f
     mock.module('@/lib/client/backend', () => ({ graphql: async (query, variables) => {
       if (query.includes('query Playbooks')) return { playbooks: [book] };
       if (query.includes('query Playbook(')) return { playbook: book };
+      if (query.includes('query Preview')) return { playbookAssignmentPreview:{
+        snapshot:book,addedLabels:[],removedLabels:[],retainedLegacyLabels:[],answersToClear:0,unchanged:false,
+        annotationVersion:annotation?.version??null,definitionVersion:book.version
+      }};
       if (query.includes('query JournalLabels')) return { journalLabels: [] };
       if (query.includes('query TradePlans')) return { tradePlans: [] };
       if (query.includes('query Trade(')) {
