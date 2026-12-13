@@ -6,7 +6,7 @@ import type { Decimal, LabelRef } from './trades-model'
 import { LABEL_REF, PLAYBOOK_FIELDS, TRADES_KEY } from './trades'
 
 export interface PlaybookRef {
-  variation?: { id: string; name: string } | null
+  selectedEdges?: Array<{ id: string; name: string; tactics: Array<{ id: string; name: string }> }>
   id: string
   name: string
   version: number
@@ -16,19 +16,32 @@ export interface Rule {
   id: string
   text: string
 }
-export interface Variation {
+export interface Tactic {
   id: string
-  name: string
+  label: LabelRef
   position: number
   archived: boolean
-  edges: LabelRef[]
-  entryTactics: LabelRef[]
   entryRules: Rule[]
   exitRules: Rule[]
-  create?: boolean
+}
+export interface Edge extends Tactic {
+  tactics: Tactic[]
+}
+export interface Selection {
+  edgeId: string
+  tacticIds: string[]
+}
+export interface RuleGroup {
+  name: string
+  edgeId?: string | null
+  tacticId?: string | null
+  entryRuleIds: string[]
+  exitRuleIds: string[]
 }
 export interface Playbook extends PlaybookRef {
-  variations?: Variation[]
+  structure?: Edge[]
+  selections?: Selection[]
+  ruleGroups?: RuleGroup[]
   formatVersion?: number
   sharedEntryRuleIds?: string[]
   sharedExitRuleIds?: string[]
@@ -56,8 +69,10 @@ export interface Review {
   exit: Score
   overall: Score
 }
-export interface VariationStats {
-  variationId: string | null
+export interface SetupStats {
+  edgeId: string | null
+  tacticId: string | null
+  tactics: SetupStats[]
   name: string
   archived: boolean
   performance: {
@@ -78,7 +93,7 @@ export interface VariationStats {
 }
 export interface PlaybookStats extends Omit<Review, 'answers' | 'snapshot'> {
   playbookId: string
-  variations: VariationStats[]
+  edges: SetupStats[]
   closed: number
   wins: number
   losses: number
@@ -91,9 +106,16 @@ export interface PlaybookStats extends Omit<Review, 'answers' | 'snapshot'> {
 }
 export type Assignment =
   | { action: 'CLEAR'; id: string }
-  | { action: 'APPLY'; id: string; version: number; edgeIds: string[]; entryTacticIds: string[]; variationId?: string }
+  | {
+      action: 'APPLY'
+      id: string
+      version: number
+      edgeIds: string[]
+      entryTacticIds: string[]
+      selections: Selection[]
+    }
 
-const REF = 'id name version archived variation { id name }'
+const REF = 'id name version archived selectedEdges { id name tactics { id name } }'
 const FIELDS = PLAYBOOK_FIELDS
 const SCORE = 'followed broken pending notApplicable'
 const SCORES = `entry { ${SCORE} } exit { ${SCORE} } overall { ${SCORE} }`
@@ -102,8 +124,11 @@ export function usePlaybooks() {
   return useQuery({
     queryKey: [...TRADES_KEY, 'playbooks'],
     queryFn: async () =>
-      (await graphql<{ playbooks: PlaybookRef[] }>(`query Playbooks { playbooks(includeArchived: true) { ${REF} } }`))
-        .playbooks,
+      (
+        await graphql<{ playbooks: PlaybookRef[] }>(
+          `query Playbooks { playbooks(includeArchived: true) { ${REF} } }`,
+        )
+      ).playbooks,
   })
 }
 
@@ -115,7 +140,8 @@ export function usePlaybookStats(workspaceId: string) {
         await graphql<{ playbookStats: PlaybookStats[] }>(
           `query PlaybookStats($w: ID!) { playbookStats(workspaceId: $w) {
         playbookId closed net wins losses breakeven winRate entryTrades exitTrades overallTrades ${SCORES}
-        variations{variationId name archived performance{closed wins losses breakeven net winRate averageNet} ${SCORES} entryTrades exitTrades overallTrades}
+        edges{edgeId tacticId name archived performance{closed wins losses breakeven net winRate averageNet} ${SCORES} entryTrades exitTrades overallTrades
+          tactics{edgeId tacticId name archived performance{closed wins losses breakeven net winRate averageNet} ${SCORES} entryTrades exitTrades overallTrades}}
       } }`,
           { w: workspaceId },
         )
@@ -124,8 +150,11 @@ export function usePlaybookStats(workspaceId: string) {
 }
 
 async function load(id: string) {
-  return (await graphql<{ playbook: Playbook }>(`query Playbook($id: ID!) { playbook(id: $id) { ${FIELDS} } }`, { id }))
-    .playbook
+  return (
+    await graphql<{ playbook: Playbook }>(`query Playbook($id: ID!) { playbook(id: $id) { ${FIELDS} } }`, {
+      id,
+    })
+  ).playbook
 }
 
 const bookKey = (id: string) => [...TRADES_KEY, 'playbooks', id]
@@ -135,6 +164,13 @@ export function usePlaybook(id: string) {
 
 export function definition(book: Playbook) {
   const clean = ({ id, text }: Rule) => ({ id, text: text.trim() })
+  const card = (value: Tactic) => ({
+    id: value.id,
+    labelId: value.label.id,
+    archived: value.archived,
+    entryRules: value.entryRules.map(clean),
+    exitRules: value.exitRules.map(clean),
+  })
   return {
     name: book.name.trim(),
     edgeIds: book.edges.map((l) => l.id).sort(),
@@ -142,21 +178,7 @@ export function definition(book: Playbook) {
     entryRules: book.entryRules.map(clean),
     exitRules: book.exitRules.map(clean),
     notes: book.notes,
-    ...(book.variations
-      ? {
-          variations: book.variations.map((v, position) => ({
-            id: v.id,
-            create: !!v.create,
-            name: v.name.trim(),
-            position,
-            archived: v.archived,
-            edgeIds: v.edges.map((l) => l.id).sort(),
-            entryTacticIds: v.entryTactics.map((l) => l.id).sort(),
-            entryRules: v.entryRules.map(clean),
-            exitRules: v.exitRules.map(clean),
-          })),
-        }
-      : {}),
+    structure: book.structure?.map((edge) => ({ ...card(edge), tactics: edge.tactics.map(card) })) ?? [],
   }
 }
 
@@ -164,9 +186,30 @@ export function definitionKey(book: Playbook) {
   const value = definition(book)
   return JSON.stringify({
     ...value,
-    variations: value.variations?.map((v) => ({ ...v, create: undefined })) ?? [],
     notes: noteKey(book.notes),
   })
+}
+
+export function selectionKey(selections: Selection[] = []) {
+  return JSON.stringify(
+    selections
+      .map((s) => [s.edgeId, [...s.tacticIds].sort()] as const)
+      .sort(([a], [b]) => a.localeCompare(b)),
+  )
+}
+
+export function selectedCards(book?: PlaybookRef | null): Selection[] {
+  return (
+    book?.selectedEdges?.map((edge) => ({ edgeId: edge.id, tacticIds: edge.tactics.map((t) => t.id) })) ?? []
+  )
+}
+
+export function selectionLabel(book?: PlaybookRef | null) {
+  return (
+    book?.selectedEdges
+      ?.map((edge) => [edge.name, ...edge.tactics.map((t) => t.name)].join(' · '))
+      .join('; ') ?? ''
+  )
 }
 
 async function write({ book, archive }: { book: Playbook; archive?: boolean }) {
@@ -179,7 +222,9 @@ async function write({ book, archive }: { book: Playbook; archive?: boolean }) {
         ? '($id: ID!, $v: Int!, $input: PlaybookInput!) { saved: updatePlaybook(id: $id, expectedVersion: $v, input: $input)'
         : '($id: ID!, $input: PlaybookInput!) { saved: createPlaybook(id: $id, input: $input)'
   try {
-    return (await graphql<{ saved: Playbook }>(`mutation SavePlaybook${operation} { ${FIELDS} } }`, variables)).saved
+    return (
+      await graphql<{ saved: Playbook }>(`mutation SavePlaybook${operation} { ${FIELDS} } }`, variables)
+    ).saved
   } catch (error) {
     if (
       error instanceof GraphQLRequestError &&

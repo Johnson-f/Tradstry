@@ -117,11 +117,11 @@ pub(super) fn failure(error: TradeError) -> CallToolResult {
         ),
         TradeError::Rejected(_, _) => ("rejected", "This change cannot be applied.".into()),
     };
-    if code == "VARIATION_REQUIRED" {
+    if code == "SELECTION_REQUIRED" {
         return reply(
             "needs_input",
             &message,
-            json!({"missing":["variation_id"],"nextActions":[message]}),
+            json!({"missing":["selections"],"nextActions":[message]}),
         );
     }
     if let Some(field) = code.strip_prefix("missing_") {

@@ -2,7 +2,12 @@ import { Combobox } from '@base-ui/react/combobox'
 import { Check, CircleAlert, MousePointer2, Plus, Tag, Target, X } from 'lucide-react'
 import { useState } from 'react'
 import { type JournalLabel, labelsOf, useCreateLabel, useJournalLabels } from '@/lib/client/trades/labels'
-import { LABEL_KIND_NAMES, type LabelKind, type LabelRef, tradeErrorMessage } from '@/lib/client/trades/trades-model'
+import {
+  LABEL_KIND_NAMES,
+  type LabelKind,
+  type LabelRef,
+  tradeErrorMessage,
+} from '@/lib/client/trades/trades-model'
 
 interface Option {
   id: string
@@ -33,7 +38,9 @@ function useOptions(kind: LabelKind, chosen: LabelRef[], query: string) {
   const name = query.trim()
   const exists = options.some((option) => !option.archived && sameName(option.label, name))
   const items =
-    name && !exists ? [...options, { id: CREATE_ID, label: name, color: null, archived: false, create: true }] : options
+    name && !exists
+      ? [...options, { id: CREATE_ID, label: name, color: null, archived: false, create: true }]
+      : options
   return { items, byId, loading: labels.isPending }
 }
 
@@ -177,7 +184,69 @@ export function LabelMultiSelect({
           />
         </Combobox.Chips>
       </Combobox.InputGroup>
-      <Options kind={props.kind} empty={`Type a name to create a ${LABEL_KIND_NAMES[props.kind].toLowerCase()}.`} />
+      <Options
+        kind={props.kind}
+        empty={`Type a name to create a ${LABEL_KIND_NAMES[props.kind].toLowerCase()}.`}
+      />
+    </Combobox.Root>
+  )
+}
+
+export function LabelSelect({
+  id,
+  kind,
+  value,
+  onChange,
+  onError,
+  disabled,
+  placeholder,
+}: {
+  id: string
+  kind: LabelKind
+  value: LabelRef | null
+  onChange: (label: LabelRef) => void
+  onError: (message: string | null) => void
+  disabled?: boolean
+  placeholder: string
+}) {
+  const labelKey = value ? value.id + ':' + value.name : ''
+  const [search, setSearch] = useState({ key: labelKey, text: value?.name ?? '' })
+  const query = search.key === labelKey ? search.text : (value?.name ?? '')
+  const setQuery = (text: string) => setSearch({ key: labelKey, text })
+  const { items, byId } = useOptions(kind, value ? [value] : [], query)
+  const create = useCreate(kind, onError)
+  const Icon = LABEL_ICONS[kind]
+  return (
+    <Combobox.Root<Option>
+      items={items}
+      value={value ? (byId(value.id) ?? null) : null}
+      inputValue={query}
+      autoHighlight
+      disabled={disabled || create.pending}
+      itemToStringLabel={(option) => option.label}
+      isItemEqualToValue={(a, b) => a.id === b.id}
+      onInputValueChange={setQuery}
+      onOpenChange={(open) => {
+        if (!open) setQuery(value?.name ?? '')
+      }}
+      onValueChange={async (option) => {
+        if (!option) return
+        const chosenId = option.create ? await create.run(option.label) : option.id
+        if (!chosenId) return
+        setQuery(option.label)
+        onChange({ id: chosenId, kind, name: option.label, color: option.color, archived: option.archived })
+      }}
+    >
+      <Combobox.InputGroup className={`${groupClass} min-h-9 flex-1`}>
+        <Icon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+        <Combobox.Input
+          id={id}
+          aria-label={placeholder}
+          placeholder={placeholder}
+          className={`${inputClass} min-w-0 w-0 font-medium`}
+        />
+      </Combobox.InputGroup>
+      <Options kind={kind} empty={`Type a name to create an ${kind === 'EDGE' ? 'edge' : 'entry tactic'}.`} />
     </Combobox.Root>
   )
 }

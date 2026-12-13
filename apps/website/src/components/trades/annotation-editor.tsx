@@ -16,7 +16,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { PlanLink } from '@/components/plans/plan-link'
 import { Checklist, TradePlaybook } from '@/components/playbooks/trade-playbook'
-import { type Assignment, scoreLabel } from '@/lib/client/trades/playbooks'
+import { type Assignment, scoreLabel, selectedCards, selectionKey } from '@/lib/client/trades/playbooks'
 import { MarketField } from '@/components/trades/behavior-fields'
 import { FormField, MoneyInput } from '@/components/trades/instrument-fields'
 import { LabelDot, LabelMultiSelect } from '@/components/trades/label-picker'
@@ -103,7 +103,7 @@ function reviewKey(draft: AnnotationDraft) {
     playbookChange: draft.review && [
       draft.review.snapshot.id,
       draft.review.snapshot.version,
-      draft.review.snapshot.variation?.id ?? null,
+      selectionKey(draft.review.snapshot.selections),
       draft.review.answers.map((a) => a.ruleId + a.state).sort(),
     ],
   }
@@ -362,7 +362,7 @@ export function AnnotationEditor({
             ? !fresh?.playbook
             : fresh?.playbook?.id === change.id &&
               fresh.playbook.version === change.version &&
-              (fresh.playbook.variation?.id ?? null) === (change.variationId ?? null) &&
+              selectionKey(selectedCards(fresh.playbook)) === selectionKey(change.selections) &&
               change.edgeIds.every((id) => fresh.edges.some((l) => l.id === id)) &&
               change.entryTacticIds.every((id) => fresh.entryTactics.some((l) => l.id === id))
         if (

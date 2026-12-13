@@ -28,56 +28,147 @@ struct Applied {
     playbook_answers: Option<Json<Answers>>,
     playbook_added_labels: Option<Json<AddedLabels>>,
 }
-pub(crate) fn effective(mut book: Playbook, wanted: Option<&ID>) -> Result<Playbook> {
-    if book.variations.is_empty() {
-        if wanted.is_some() {
-            return invalid("INVALID_VARIATION", "This playbook has no variations.");
+pub(crate) fn effective(mut book: Playbook, selections: &[Selection]) -> Result<Playbook> {
+    let wanted = selection_key(selections)?;
+    book.shared_entry_rule_ids = book.entry_rules.iter().map(|r| r.id.clone()).collect();
+    book.shared_exit_rule_ids = book.exit_rules.iter().map(|r| r.id.clone()).collect();
+    book.rule_groups = vec![RuleGroup {
+        name: book.name.clone(),
+        edge_id: None,
+        tactic_id: None,
+        entry_rule_ids: book.shared_entry_rule_ids.clone(),
+        exit_rule_ids: book.shared_exit_rule_ids.clone(),
+    }];
+    book.selections.clear();
+    book.selected_edges.clear();
+    if book.structure.is_empty() {
+        if !wanted.is_empty() {
+            return invalid("INVALID_SELECTION", "This playbook has no edge cards.");
         }
     } else {
-        let active = book
-            .variations
-            .iter()
-            .filter(|v| !v.archived)
-            .collect::<Vec<_>>();
-        let selected = match wanted {
-            Some(key) => active
+        if wanted.is_empty() {
+            return invalid(
+                "SELECTION_REQUIRED",
+                "Choose the edges and entry tactics used, then read their combined checklist.",
+            );
+        }
+        for (edge_id, tactics) in &wanted {
+            let Some(edge) = book
+                .structure
                 .iter()
-                .find(|v| v.id == *key)
-                .copied()
-                .ok_or_else(|| {
-                    TradeError::Invalid(
-                        "INVALID_VARIATION",
-                        "Choose an active variation from this playbook.".into(),
-                    )
-                })?,
-            None if active.len() == 1 => active[0],
-            _ => {
+                .find(|e| e.id.0 == *edge_id && !e.archived && !e.label.archived)
+            else {
                 return invalid(
-                    "VARIATION_REQUIRED",
-                    format!(
-                        "Choose a variation: {}.",
-                        active
-                            .iter()
-                            .map(|v| format!("{} ({})", v.name, v.id.0))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
+                    "INVALID_SELECTION",
+                    "Choose an active edge from this playbook.",
+                );
+            };
+            if tactics.is_empty()
+                && edge
+                    .tactics
+                    .iter()
+                    .any(|t| !t.archived && !t.label.archived)
+            {
+                return invalid(
+                    "SELECTION_REQUIRED",
+                    format!("Which entry tactics did you use for {}?", edge.label.name),
                 );
             }
-        };
-        book.variation = Some(VariationRef {
-            id: selected.id.clone(),
-            name: selected.name.clone(),
-        });
-        book.edges = selected.edges.clone();
-        book.entry_tactics = selected.entry_tactics.clone();
-        book.shared_entry_rule_ids = book.entry_rules.iter().map(|r| r.id.clone()).collect();
-        book.shared_exit_rule_ids = book.exit_rules.iter().map(|r| r.id.clone()).collect();
-        book.entry_rules.extend(selected.entry_rules.clone());
-        book.exit_rules.extend(selected.exit_rules.clone());
+            if tactics.iter().any(|id| {
+                !edge
+                    .tactics
+                    .iter()
+                    .any(|t| t.id.0 == *id && !t.archived && !t.label.archived)
+            }) {
+                return invalid(
+                    "INVALID_SELECTION",
+                    "Choose active tactics within their selected edge.",
+                );
+            }
+            let shared = book.entry_rules.len()
+                + book.exit_rules.len()
+                + edge.entry_rules.len()
+                + edge.exit_rules.len();
+            if shared == 0
+                && (tactics.is_empty()
+                    || edge.tactics.iter().any(|t| {
+                        tactics.contains(&t.id.0)
+                            && t.entry_rules.is_empty()
+                            && t.exit_rules.is_empty()
+                    }))
+            {
+                return invalid(
+                    "INVALID_SELECTION",
+                    "Add rules for each selected edge and tactic, or shared rules, before assigning this checklist.",
+                );
+            }
+        }
+        book.edges.clear();
+        book.entry_tactics.clear();
+        for edge in &book.structure {
+            let Some(wanted_tactics) = wanted.get(&edge.id.0) else {
+                continue;
+            };
+            let selected = edge
+                .tactics
+                .iter()
+                .filter(|t| wanted_tactics.contains(&t.id.0))
+                .collect::<Vec<_>>();
+            book.edges.push(edge.label.clone());
+            book.entry_rules.extend(edge.entry_rules.clone());
+            book.exit_rules.extend(edge.exit_rules.clone());
+            book.rule_groups.push(RuleGroup {
+                name: edge.label.name.clone(),
+                edge_id: Some(edge.id.clone()),
+                tactic_id: None,
+                entry_rule_ids: edge.entry_rules.iter().map(|r| r.id.clone()).collect(),
+                exit_rule_ids: edge.exit_rules.iter().map(|r| r.id.clone()).collect(),
+            });
+            book.selections.push(Selection {
+                edge_id: edge.id.clone(),
+                tactic_ids: selected.iter().map(|t| t.id.clone()).collect(),
+            });
+            book.selected_edges.push(SelectedEdge {
+                id: edge.id.clone(),
+                name: edge.label.name.clone(),
+                tactics: selected
+                    .iter()
+                    .map(|t| SelectedTactic {
+                        id: t.id.clone(),
+                        name: t.label.name.clone(),
+                    })
+                    .collect(),
+            });
+            for tactic in selected {
+                if !book.entry_tactics.iter().any(|l| l.id == tactic.label.id) {
+                    book.entry_tactics.push(tactic.label.clone());
+                }
+                book.entry_rules.extend(tactic.entry_rules.clone());
+                book.exit_rules.extend(tactic.exit_rules.clone());
+                book.rule_groups.push(RuleGroup {
+                    name: tactic.label.name.clone(),
+                    edge_id: Some(edge.id.clone()),
+                    tactic_id: Some(tactic.id.clone()),
+                    entry_rule_ids: tactic.entry_rules.iter().map(|r| r.id.clone()).collect(),
+                    exit_rule_ids: tactic.exit_rules.iter().map(|r| r.id.clone()).collect(),
+                });
+            }
+        }
     }
-    book.variations.clear();
-    book.format_version = 2;
+    if book.entry_rules.len() > 50 || book.exit_rules.len() > 50 {
+        return invalid(
+            "INVALID_SELECTION",
+            "The selected checklist can contain at most 50 entry and 50 exit rules, including shared rules.",
+        );
+    }
+    if book.entry_rules.is_empty() && book.exit_rules.is_empty() {
+        return invalid(
+            "INVALID_SELECTION",
+            "The selected checklist needs at least one rule.",
+        );
+    }
+    book.structure.clear();
+    book.format_version = 3;
     Ok(book)
 }
 
@@ -116,20 +207,22 @@ pub(super) async fn prepare(
             None
         }
         PlaybookAction::Apply => {
-            // An explicit same-choice request does not reload an archived or changed definition.
+            // An explicit same-choice request keeps the saved rules even after cards are deleted.
             if let Some(old) = old
                 && old.id == change.id
-                && old.variation.as_ref().map(|v| &v.id) == change.variation_id.as_ref()
-                && old.variation.is_some()
+                && let Some(selected) = &change.selections
+                && selection_key(&old.selections)? == selection_key(selected)?
             {
                 Some(old.0.clone())
             } else {
                 let book = get(conn, user, id).await?;
-                let applied = effective(book.clone(), change.variation_id.as_ref())?;
+                let applied = effective(
+                    book.clone(),
+                    change.selections.as_deref().unwrap_or_default(),
+                )?;
                 if let Some(old) = old
                     && old.id == change.id
-                    && old.variation.as_ref().map(|v| &v.id)
-                        == applied.variation.as_ref().map(|v| &v.id)
+                    && selection_key(&old.selections)? == selection_key(&applied.selections)?
                 {
                     Some(old.0.clone())
                 } else {
@@ -142,7 +235,12 @@ pub(super) async fn prepare(
         }
         _ => return invalid("INVALID_PLAYBOOK", "Preview apply or clear."),
     };
-    let unchanged = matches!((old,&snapshot),(Some(a),Some(b)) if a.id==b.id && a.variation.as_ref().map(|v|&v.id)==b.variation.as_ref().map(|v|&v.id));
+    let unchanged = match (old, &snapshot) {
+        (Some(a), Some(b)) => {
+            a.id == b.id && selection_key(&a.selections)? == selection_key(&b.selections)?
+        }
+        _ => false,
+    };
     let old_provenance = current
         .as_ref()
         .and_then(|c| c.playbook_added_labels.as_ref());

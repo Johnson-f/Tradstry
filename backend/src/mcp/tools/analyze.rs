@@ -164,7 +164,8 @@ enum Query {
         workspace: Option<String>,
         period: Option<Period>,
         playbook_id: Option<String>,
-        variation_id: Option<String>,
+        edge_id: Option<String>,
+        tactic_id: Option<String>,
         adherence: Option<Adherence>,
         rank_by: Option<Metric>,
         limit: Option<u32>,
@@ -237,12 +238,16 @@ impl TradstryMcp {
                 workspace,
                 period,
                 playbook_id,
-                variation_id,
+                edge_id,
+                tactic_id,
                 adherence,
                 rank_by,
                 limit,
                 cursor,
             } => {
+                if tactic_id.is_some() && edge_id.as_deref().is_none_or(|id| id == "none") {
+                    return Ok(tool_error("Provide an edge card ID with tactic_id."));
+                }
                 let user = caller.user_id;
                 let workspace = match self.workspace(user, workspace.as_deref()).await? {
                     Ok(w) => w,
@@ -272,14 +277,14 @@ impl TradstryMcp {
                         playbook_id
                             .as_ref()
                             .is_none_or(|s| g.playbook_id.to_string() == *s)
-                            && g.view(variation_id.as_deref())
+                            && g.view(edge_id.as_deref(), tactic_id.as_deref())
                                 .is_some_and(|v| v.selected(adherence).closed > 0)
                     })
                     .collect::<Vec<_>>();
                 if let Some(m) = rank_by {
                     books.sort_by_key(|b| {
                         std::cmp::Reverse(
-                            b.view(variation_id.as_deref())
+                            b.view(edge_id.as_deref(), tactic_id.as_deref())
                                 .and_then(|v| v.selected(adherence).metric(m)),
                         )
                     });
@@ -290,7 +295,8 @@ impl TradstryMcp {
                     window.from,
                     window.to,
                     playbook_id,
-                    variation_id,
+                    edge_id,
+                    tactic_id,
                     adherence,
                     rank_by
                 ]);
@@ -305,7 +311,7 @@ impl TradstryMcp {
                         .map(|b| {
                             let mut v = json!(b);
                             v["selected"] = json!(
-                                b.view(variation_id.as_deref())
+                                b.view(edge_id.as_deref(), tactic_id.as_deref())
                                     .map(|v| v.selected(adherence))
                             );
                             v
@@ -320,9 +326,10 @@ impl TradstryMcp {
                 data["unassigned"] = json!(report.unassigned);
                 data["volume"] = json!(volume);
                 data["adherenceFilter"] = json!(adherence);
-                data["variationFilter"] = json!(variation_id);
+                data["edgeFilter"] = json!(edge_id);
+                data["tacticFilter"] = json!(tactic_id);
                 data["warnings"] = json!([
-                    "Coverage and execution volume cover the whole period. Rule counts overlap. Associations do not establish causation."
+                    "Edges and tactics overlap: a trade counts once overall and once for each selected card. Tactic adherence includes its own rules plus shared playbook/edge rules, not other tactics. Coverage and volume cover the whole period. Associations do not establish causation."
                 ]);
                 return Ok(respond(
                     format!(

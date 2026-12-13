@@ -68,7 +68,7 @@ export function DecisionDialog({
           <DialogDescription className="text-xs leading-5">{copy.description}</DialogDescription>
         </DialogHeader>
         {decision.kind === 'combine_legs' && (
-          <div className="flex flex-col gap-1.5">
+          <div className="flex flex-col gap-2">
             <Label htmlFor={`${id}-label`} className="text-xs font-normal text-muted-foreground">
               Strategy name (optional)
             </Label>

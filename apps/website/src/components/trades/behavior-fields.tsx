@@ -44,7 +44,7 @@ export function MarketField({
 }) {
   const id = useId()
   return (
-    <div className="flex flex-col gap-1.5">
+    <div className="flex flex-col gap-2">
       <span id={id} className={fieldLabelClass}>
         Market
       </span>

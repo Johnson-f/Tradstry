@@ -29,9 +29,9 @@ MCP writes use these same transactions. A confirmed plan link and its journal ri
 | `WORKSPACES` | workspaces (including the calculator rule) | `['workspaces']`, `['planning-rule']`, `['workspace']` |
 | `BROKERAGE` | connections, accounts, sync jobs, activities, orders, holdings | `['brokerage']`, `['workspace']`, `['planning-rule']`, `['workspaces']` |
 
-A new table that users can see needs a row in the migration's trigger list and, if it gets a new topic, a line in `TOPIC_KEYS`.
+A table mutated independently needs a row in the migration's trigger list and, if it gets a new topic, a line in `TOPIC_KEYS`. Child tables written only with their parent use the parent's notification.
 
-Every change to a playbook's base or variation label links, variation rules/order/archive state, or shared rules updates its parent in the same transaction. Read-only assignment previews roll back and emit no change. JOURNAL refreshes include the selected variation and effective checklist. The parent triggers the refresh. A label merge also advances the affected journal entry versions. Notifications carry no rule text or notes.
+Every change to a playbook's edge/tactic cards, rules, order, archive state or deletion updates its parent in the same transaction. The parent triggers the refresh, including full-tree replacements; child rows do not each emit a message. Read-only assignment previews roll back and emit no change. JOURNAL refreshes include selected edges/tactics and the grouped effective checklist. A label merge also advances affected playbook and journal entry versions. Notifications carry no rule text or notes.
 
 ## Journal entries
 

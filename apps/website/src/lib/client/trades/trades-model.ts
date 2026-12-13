@@ -340,7 +340,7 @@ export function annotationInput(
     ok: true,
     input: {
       ...(draft.review ? { playbookChange: {
-        action: 'ANSWER', id: draft.review.snapshot.id, version: draft.review.snapshot.version, answers: draft.review.answers, variationId: draft.review.snapshot.variation?.id,
+        action: 'ANSWER', id: draft.review.snapshot.id, version: draft.review.snapshot.version, answers: draft.review.answers, selections: draft.review.snapshot.selections ?? [],
       } } : {}),
       notes: draft.notes,
       edgeIds: draft.edgeIds,

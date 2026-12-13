@@ -47,8 +47,10 @@ const COLUMNS: Array<[header: string, value: (row: ExportRow) => string | number
   ['Broke 30-minute rule', (row) => yesNo(row.trade.annotation?.behavior.brokeThirtyMinuteRule)],
   ['Notes', (row) => (row.trade.annotation ? noteText(row.trade.annotation.notes).trim() : '')],
   ['Playbook', (row) => row.trade.annotation?.playbook?.name ?? ''],
-  ['Variation', (row) => row.trade.annotation?.playbook?.variation?.name ?? ''],
-  ['Variation ID', (row) => row.trade.annotation?.playbook?.variation?.id ?? ''],
+  ['Playbook edges', (row) => row.trade.annotation?.playbook?.selectedEdges?.map((e) => e.name).join('; ') ?? ''],
+  ['Playbook edge IDs', (row) => row.trade.annotation?.playbook?.selectedEdges?.map((e) => e.id).join('; ') ?? ''],
+  ['Playbook tactics', (row) => row.trade.annotation?.playbook?.selectedEdges?.flatMap((e) => e.tactics.map((t) => e.name + ': ' + t.name)).join('; ') ?? ''],
+  ['Playbook tactic IDs', (row) => row.trade.annotation?.playbook?.selectedEdges?.flatMap((e) => e.tactics.map((t) => t.id)).join('; ') ?? ''],
   ['Playbook version', (row) => row.trade.annotation?.playbook?.version ?? null],
 ]
 

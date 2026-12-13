@@ -12,10 +12,13 @@ use sqlx::{PgConnection, PgPool, types::Json};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 mod assignment;
-mod variations;
+mod hierarchy;
 pub(crate) use assignment::effective;
 pub use assignment::{AssignmentPreview, preview};
-pub use variations::{Variation, VariationInput, VariationRef};
+pub(crate) use hierarchy::selection_key;
+pub use hierarchy::{
+    Edge, EdgeInput, RuleGroup, SelectedEdge, SelectedTactic, Selection, Tactic, TacticInput,
+};
 type Result<T> = std::result::Result<T, TradeError>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, SimpleObject, InputObject)]
@@ -37,9 +40,13 @@ pub struct Playbook {
     pub exit_rules: Vec<PlaybookRule>,
     pub notes: Value,
     #[serde(default)]
-    pub variations: Vec<Variation>,
+    pub structure: Vec<Edge>,
     #[serde(default)]
-    pub variation: Option<VariationRef>,
+    pub selections: Vec<Selection>,
+    #[serde(default)]
+    pub selected_edges: Vec<SelectedEdge>,
+    #[serde(default)]
+    pub rule_groups: Vec<RuleGroup>,
     #[serde(default)]
     pub format_version: i32,
     #[serde(default)]
@@ -50,8 +57,8 @@ pub struct Playbook {
 
 #[derive(Debug, Clone, SimpleObject, Deserialize, Serialize)]
 pub struct PlaybookRef {
-    #[serde(default)]
-    pub variation: Option<VariationRef>,
+    #[serde(default, rename = "selectedEdges", alias = "selected_edges")]
+    pub selected_edges: Vec<SelectedEdge>,
     pub id: ID,
     pub name: String,
     pub version: i32,
@@ -60,7 +67,7 @@ pub struct PlaybookRef {
 
 #[derive(InputObject)]
 pub struct PlaybookInput {
-    pub variations: Option<Vec<VariationInput>>,
+    pub structure: Option<Vec<EdgeInput>>,
     pub name: String,
     #[graphql(default)]
     pub edge_ids: Vec<ID>,
@@ -86,7 +93,7 @@ pub async fn list(pool: &PgPool, user: Uuid, archived: bool) -> Result<Vec<Playb
     Ok(rows
         .into_iter()
         .map(|(id, name, version, archived)| PlaybookRef {
-            variation: None,
+            selected_edges: vec![],
             id: ID(id.to_string()),
             name,
             version,
@@ -112,7 +119,8 @@ pub async fn get(conn: &mut PgConnection, user: Uuid, id: Uuid) -> Result<Playbo
          ) labels ON labels.playbook_id = p.id
          WHERE p.user_id = $1 AND p.id = $2 GROUP BY p.id",
     ).bind(user).bind(id).fetch_optional(&mut *conn).await?.ok_or(TradeError::NotFound)?;
-    book.variations = variations::list(conn, user, id).await?;
+    book.structure = hierarchy::list(conn, user, id).await?;
+    book.format_version = 3;
     Ok(book)
 }
 
@@ -128,12 +136,6 @@ fn validate(input: &mut PlaybookInput) -> Result<()> {
     input.name = input.name.trim().to_owned();
     if !(1..=100).contains(&input.name.chars().count()) {
         return invalid("INVALID_PLAYBOOK", "Enter a name up to 100 characters.");
-    }
-    if input.variations.as_ref().is_none_or(Vec::is_empty)
-        && input.entry_rules.is_empty()
-        && input.exit_rules.is_empty()
-    {
-        return invalid("INVALID_PLAYBOOK", "Add an entry or exit rule.");
     }
     if input.entry_rules.len() > 50 || input.exit_rules.len() > 50 {
         return invalid("INVALID_PLAYBOOK", "Use at most 50 rules in each section.");
@@ -173,12 +175,10 @@ fn write_error(e: sqlx::Error) -> TradeError {
     if let sqlx::Error::Database(db) = &e
         && db.is_unique_violation()
     {
-        if db.constraint() == Some("active_playbook_name")
-            || db.constraint() == Some("active_variation_name")
-        {
+        if db.constraint() == Some("active_playbook_name") {
             return TradeError::Invalid(
                 "PLAYBOOK_EXISTS",
-                "An active playbook or variation already has that name.".into(),
+                "An active playbook already has that name.".into(),
             );
         }
         return TradeError::Conflict;
@@ -222,17 +222,16 @@ pub(crate) async fn write_in(
             ).bind(id).bind(user).bind(archived).execute(&mut *conn).await.map_err(write_error)?;
         }
         Write::Create(mut input) | Write::Edit(_, mut input) => {
-            let variation_updates = input.variations.clone();
             let existing = if create {
                 vec![]
             } else {
-                variations::list(conn, user, id).await?
+                hierarchy::list(conn, user, id).await?
             };
-            let final_variations = variations::merge(existing, variation_updates.as_deref())?;
-            variations::validate(&mut input, &final_variations)?;
-            // Validation must consider existing variations when older callers omit that field.
-            input.variations = Some(final_variations.clone());
+            if input.structure.is_none() {
+                input.structure = Some(existing.iter().map(EdgeInput::from).collect());
+            }
             validate(&mut input)?;
+            hierarchy::validate(&mut input)?;
             let statement = if create {
                 "INSERT INTO playbooks(id,user_id,name,entry_rules,exit_rules,notes) VALUES($1,$2,$3,$4,$5,$6)"
             } else {
@@ -248,9 +247,14 @@ pub(crate) async fn write_in(
                 .execute(&mut *conn)
                 .await
                 .map_err(write_error)?;
-            if let Some(updates) = &variation_updates {
-                variations::save(conn, user, id, updates).await?;
-            }
+            hierarchy::save(
+                conn,
+                user,
+                id,
+                input.structure.as_deref().unwrap(),
+                &existing,
+            )
+            .await?;
             for (ids, kind) in [
                 (input.edge_ids, "edge"),
                 (input.entry_tactic_ids, "entry_tactic"),
@@ -309,7 +313,7 @@ pub enum PlaybookAction {
 
 #[derive(Debug, Clone, InputObject)]
 pub struct PlaybookChange {
-    pub(crate) variation_id: Option<ID>,
+    pub(crate) selections: Option<Vec<Selection>>,
     pub(crate) action: PlaybookAction,
     pub(crate) id: ID,
     pub(crate) version: Option<i32>,
@@ -444,7 +448,7 @@ fn validate_change(change: &PlaybookChange) -> Result<()> {
             !has_defaults
                 && change.version.is_none()
                 && change.answers.is_none()
-                && change.variation_id.is_none()
+                && change.selections.is_none()
         }
     };
     if valid {
@@ -491,15 +495,14 @@ pub(super) async fn change(
             if p.unchanged {
                 return Ok(());
             }
-            let variation = p
+            let selections = p
                 .snapshot
                 .as_ref()
-                .and_then(|b| b.variation.as_ref())
-                .map(|v| uuid(&v.id))
-                .transpose()?;
+                .map(|b| b.selections.clone())
+                .unwrap_or_default();
             let book_id = p.snapshot.as_ref().map(|b| uuid(&b.id)).transpose()?;
-            sqlx::query("UPDATE trade_annotations SET playbook_id=$2,playbook_snapshot=$3,playbook_answers=CASE WHEN $2::uuid IS NULL THEN NULL ELSE '{}'::jsonb END,playbook_variation_id=$4,playbook_added_labels=$5 WHERE id=$1")
-                .bind(annotation).bind(book_id).bind(p.snapshot.map(Json)).bind(variation).bind(p.provenance.map(Json)).execute(conn).await?;
+            sqlx::query("UPDATE trade_annotations SET playbook_id=$2,playbook_snapshot=$3,playbook_answers=CASE WHEN $2::uuid IS NULL THEN NULL ELSE '{}'::jsonb END,playbook_selection=$4,playbook_added_labels=$5,playbook_variation_id=NULL WHERE id=$1")
+                .bind(annotation).bind(book_id).bind(p.snapshot.map(Json)).bind(Json(selections)).bind(p.provenance.map(Json)).execute(conn).await?;
         }
         PlaybookAction::Answer if !has_defaults && change.answers.is_some() => {
             if current != Some(id) {
@@ -511,10 +514,8 @@ pub(super) async fn change(
             .bind(annotation)
             .fetch_one(&mut *conn)
             .await?;
-            if change
-                .variation_id
-                .as_ref()
-                .is_some_and(|v| snapshot.variation.as_ref().map(|s| &s.id) != Some(v))
+            if let Some(selections) = &change.selections
+                && selection_key(selections)? != selection_key(&snapshot.selections)?
             {
                 return Err(TradeError::Conflict);
             }

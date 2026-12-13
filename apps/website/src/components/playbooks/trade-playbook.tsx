@@ -3,19 +3,46 @@ import { BookOpen, ChevronDown } from 'lucide-react'
 import { useId, useState } from 'react'
 import { Toggles } from '@/components/trades/behavior-fields'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import {
   type Assignment,
+  type Playbook,
   type Review,
   type RuleState,
   type Rule,
   type Score,
+  type Selection,
   scoreLabel,
+  selectedCards,
+  selectionLabel,
   usePlaybook,
   usePlaybooks,
   useAssignmentPreview,
 } from '@/lib/client/trades/playbooks'
 import { Guidance } from './playbook-editor'
+
+function groups(book: Playbook) {
+  if (!book.ruleGroups?.length)
+    return [
+      { key: 'playbook', title: 'Playbook rules', entryRules: book.entryRules, exitRules: book.exitRules },
+    ]
+  return book.ruleGroups
+    .map((group, index) => {
+      const edge = book.selectedEdges?.find((e) => e.id === group.edgeId)
+      return {
+        key: String(index),
+        title: group.tacticId
+          ? (edge?.name ? edge.name + ' · ' : '') + group.name
+          : group.edgeId
+            ? group.name + ' · Shared edge rules'
+            : 'Shared playbook rules',
+        entryRules: book.entryRules.filter((r) => group.entryRuleIds.includes(r.id)),
+        exitRules: book.exitRules.filter((r) => group.exitRuleIds.includes(r.id)),
+      }
+    })
+    .filter((group) => group.entryRules.length + group.exitRules.length > 0)
+}
 
 export function TradePlaybook({
   workspaceId,
@@ -36,14 +63,28 @@ export function TradePlaybook({
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState('')
   const [id, setId] = useState('')
-  const [variationId, setVariationId] = useState('')
+  const [selections, setSelections] = useState<Selection[]>([])
   const [remove, setRemove] = useState(false)
   const current = review?.snapshot
   const definition = usePlaybook(id)
   const book = definition.data
-  const active = book?.variations?.filter((v) => !v.archived) ?? []
-  const selected = active.find((v) => v.id === variationId) ?? (active.length === 1 ? active[0] : undefined)
-  const available = !!book && !book.archived && (!book.variations?.length || !!selected)
+  const active = book?.structure?.filter((e) => !e.archived && !e.label.archived) ?? []
+  const chosen = active.filter((e) => selections.some((s) => s.edgeId === e.id))
+  const available =
+    !!book &&
+    !book.archived &&
+    (!book.structure?.length ||
+      (selections.length > 0 &&
+        selections.every((s) => {
+          const edge = active.find((e) => e.id === s.edgeId)
+          if (!edge) return false
+          const tactics = edge.tactics.filter((t) => !t.archived && !t.label.archived)
+          return (
+            (!tactics.length || s.tacticIds.length > 0) &&
+            s.tacticIds.every((id) => tactics.some((t) => t.id === id))
+          )
+        })))
+  const unique = (ids: string[]) => [...new Set(ids)]
   const change: Assignment | null =
     remove && current
       ? { action: 'CLEAR', id: current.id }
@@ -52,18 +93,30 @@ export function TradePlaybook({
             action: 'APPLY',
             id: book.id,
             version: book.version,
-            variationId: selected?.id,
-            edgeIds: (selected ?? book).edges.filter((l) => !l.archived).map((l) => l.id),
-            entryTacticIds: (selected ?? book).entryTactics.filter((l) => !l.archived).map((l) => l.id),
+            selections,
+            edgeIds: book.structure?.length
+              ? unique(chosen.map((e) => e.label.id))
+              : book.edges.filter((l) => !l.archived).map((l) => l.id),
+            entryTacticIds: book.structure?.length
+              ? unique(
+                  chosen.flatMap((e) =>
+                    e.tactics
+                      .filter((t) => selections.find((s) => s.edgeId === e.id)?.tacticIds.includes(t.id))
+                      .map((t) => t.label.id),
+                  ),
+                )
+              : book.entryTactics.filter((l) => !l.archived).map((l) => l.id),
           }
         : null
   const preview = useAssignmentPreview(workspaceId, tradeId, version, open ? change : null)
   const result = preview.data
-  const options = catalog.data?.filter((b) => !b.archived && b.name.toLowerCase().includes(search.trim().toLowerCase()))
+  const options = catalog.data?.filter(
+    (b) => !b.archived && b.name.toLowerCase().includes(search.trim().toLowerCase()),
+  )
   function close() {
     setOpen(false)
     setId('')
-    setVariationId('')
+    setSelections([])
     setRemove(false)
     setSearch('')
   }
@@ -97,7 +150,7 @@ export function TradePlaybook({
       {current && (
         <p className="break-words text-sm font-medium">
           {current.name}
-          {current.variation && ' · ' + current.variation.name}
+          {selectionLabel(current) && ' · ' + selectionLabel(current)}
         </p>
       )}
       {!open && (
@@ -109,7 +162,7 @@ export function TradePlaybook({
             onClick={() => {
               setOpen(true)
               setId(current?.id ?? '')
-              setVariationId(current?.variation?.id ?? '')
+              setSelections(selectedCards(current))
             }}
           >
             {current ? 'Change' : 'Choose playbook'}
@@ -144,7 +197,7 @@ export function TradePlaybook({
                     disabled={disabled}
                     onClick={() => {
                       setId('')
-                      setVariationId('')
+                      setSelections([])
                     }}
                   >
                     Choose another playbook
@@ -157,9 +210,9 @@ export function TradePlaybook({
                     aria-label="Search playbooks"
                     placeholder="Search playbooks…"
                     value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') e.preventDefault()
+                    onChange={(event) => setSearch(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') event.preventDefault()
                     }}
                   />
                   {catalog.isError ? (
@@ -175,7 +228,7 @@ export function TradePlaybook({
                           className="block w-full rounded-md px-2 py-2 text-left hover:bg-muted"
                           onClick={() => {
                             setId(option.id)
-                            setVariationId('')
+                            setSelections([])
                           }}
                         >
                           {option.name}
@@ -189,113 +242,161 @@ export function TradePlaybook({
               {id && (definition.isError || book?.archived) && (
                 <p role="alert">This playbook is unavailable. Choose another.</p>
               )}
-              {!!book?.variations?.length && (
-                <fieldset className="space-y-2">
-                  <legend className="mb-2 font-medium">Choose a variation</legend>
-                  {active.map((v) => (
-                    <label
-                      key={v.id}
-                      className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 ${selected?.id === v.id ? 'border-foreground/40 bg-muted/40' : ''}`}
-                    >
-                      <input
-                        type="radio"
-                        name={tradeId + '-variation'}
-                        value={v.id}
-                        checked={selected?.id === v.id}
-                        disabled={disabled}
-                        onChange={() => setVariationId(v.id)}
-                        className="mt-1"
-                      />
-                      <span className="min-w-0">
-                        <span className="block break-words font-medium">{v.name}</span>
-                        <span className="block break-words text-xs text-muted-foreground">
-                          {[...v.edges, ...v.entryTactics]
-                            .filter((l) => !l.archived)
-                            .map((l) => l.name)
-                            .join(' · ') || 'No labels'}
-                        </span>
-                      </span>
-                    </label>
-                  ))}
-                  {!active.length && <p role="alert">Restore or add a variation in the playbook before applying it.</p>}
+              {!!book?.structure?.length && (
+                <fieldset disabled={disabled} className="space-y-2">
+                  <legend className="mb-2 font-medium">Which edges and tactics did you use?</legend>
+                  <p className="text-xs text-muted-foreground">
+                    Select every tactic you used. Shared rules are included once.
+                  </p>
+                  {active.map((edge) => {
+                    const selection = selections.find((s) => s.edgeId === edge.id)
+                    const tactics = edge.tactics.filter((t) => !t.archived && !t.label.archived)
+                    return (
+                      <div key={edge.id} className="space-y-2 rounded-lg border p-3">
+                        <label className="flex cursor-pointer items-center gap-2 font-medium">
+                          <Checkbox
+                            aria-label={'Use ' + edge.label.name}
+                            checked={!!selection}
+                            onCheckedChange={(checked) => {
+                              setSelections((old) =>
+                                checked
+                                  ? [
+                                      ...old,
+                                      {
+                                        edgeId: edge.id,
+                                        tacticIds: tactics.length === 1 ? [tactics[0].id] : [],
+                                      },
+                                    ]
+                                  : old.filter((s) => s.edgeId !== edge.id),
+                              )
+                            }}
+                          />
+                          {edge.label.name}
+                        </label>
+                        {selection && (
+                          <div className="space-y-2 pl-6">
+                            {tactics.map((tactic) => (
+                              <label key={tactic.id} className="flex cursor-pointer items-center gap-2">
+                                <Checkbox
+                                  aria-label={'Use ' + tactic.label.name + ' under ' + edge.label.name}
+                                  checked={selection.tacticIds.includes(tactic.id)}
+                                  onCheckedChange={(checked) =>
+                                    setSelections((old) =>
+                                      old.map((s) =>
+                                        s.edgeId === edge.id
+                                          ? {
+                                              ...s,
+                                              tacticIds: checked
+                                                ? [...s.tacticIds, tactic.id]
+                                                : s.tacticIds.filter((id) => id !== tactic.id),
+                                            }
+                                          : s,
+                                      ),
+                                    )
+                                  }
+                                />
+                                {tactic.label.name}
+                              </label>
+                            ))}
+                            {!tactics.length && (
+                              <p className="text-xs text-muted-foreground">Uses this edge’s shared rules.</p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                  {!active.length && (
+                    <p role="alert">
+                      This playbook has no available edges. Restore or add one in the library.
+                    </p>
+                  )}
                 </fieldset>
+              )}
+              {book && !available && active.length > 0 && (
+                <p className="text-xs text-muted-foreground">
+                  Choose an edge and the entry tactics you used.
+                </p>
               )}
             </>
           )}
-          {change && preview.isPending && <p role="status">Preparing the review…</p>}
-          {preview.isError && (
+          {(remove || available) && preview.isFetching && (
+            <p className="text-muted-foreground">Loading checklist…</p>
+          )}
+          {(remove || available) && preview.isError && (
             <div role="alert" className="space-y-2">
-              <p>Could not prepare this assignment. Your trade has not changed.</p>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => {
-                  void definition.refetch()
-                  void preview.refetch()
-                }}
-              >
-                Refresh preview
+              <p>
+                {preview.error instanceof Error ? preview.error.message : 'Could not load this checklist.'}
+              </p>
+              <Button type="button" variant="outline" size="sm" onClick={() => void preview.refetch()}>
+                Retry preview
               </Button>
             </div>
           )}
-          {result && !preview.isError && (
+          {result && (remove || available) && !preview.isFetching && !preview.isError && (
             <div className="space-y-3">
-              {result.snapshot && (
-                <div className="space-y-3">
-                  {(['entryRules', 'exitRules'] as const).map(
-                    (section) =>
-                      result.snapshot![section].length > 0 && (
-                        <section key={section}>
-                          <h4 className="font-medium">{section === 'entryRules' ? 'Entry rules' : 'Exit rules'}</h4>
-                          <ol className="list-decimal space-y-1 pl-5">
-                            {result.snapshot![section].map((rule) => (
-                              <li key={rule.id} className="break-words">
-                                {rule.text}
-                                {result.snapshot?.variation && (
-                                  <span className="ml-2 text-xs text-muted-foreground">
-                                    {(section === 'entryRules'
-                                      ? result.snapshot.sharedEntryRuleIds
-                                      : result.snapshot.sharedExitRuleIds
-                                    )?.includes(rule.id)
-                                      ? 'Shared'
-                                      : result.snapshot.variation.name}
-                                  </span>
-                                )}
-                              </li>
-                            ))}
-                          </ol>
-                        </section>
-                      ),
+              {result.unchanged ? (
+                <p>Your saved checklist and answers will stay unchanged.</p>
+              ) : (
+                <>
+                  {current && (
+                    <p className="rounded-lg bg-muted p-3">
+                      {remove ? 'Remove this playbook from the trade?' : 'Replace the current selection?'}{' '}
+                      {result.answersToClear
+                        ? result.answersToClear + ' saved answers will be cleared, including shared answers.'
+                        : 'The trade will use the checklist shown below.'}
+                    </p>
                   )}
-                  <Guidance book={result.snapshot} collapsible />
-                </div>
-              )}
-              {result.addedLabels.length > 0 && <p>Adding {result.addedLabels.map((l) => l.name).join(', ')}.</p>}
-              {result.removedLabels.length > 0 && (
-                <p>
-                  Removing labels added by the previous assignment —{' '}
-                  {result.removedLabels.map((l) => l.name).join(', ')}.
-                </p>
-              )}
-              {result.retainedLegacyLabels.length > 0 && (
-                <p className="text-muted-foreground">
-                  Keeping earlier labels because their original source is unknown —{' '}
-                  {result.retainedLegacyLabels.map((l) => l.name).join(', ')}.
-                </p>
-              )}
-              {current && !result.unchanged && (
-                <p role="alert">
-                  This replaces the old checklist and clears {result.answersToClear} recorded answers, including shared
-                  answers. Notes, risk and independently recorded labels stay.
-                </p>
+                  {result.addedLabels.length > 0 && (
+                    <p>Add labels: {result.addedLabels.map((l) => l.name).join(', ')}</p>
+                  )}
+                  {result.removedLabels.length > 0 && (
+                    <p>
+                      Remove labels from the previous selection:{' '}
+                      {result.removedLabels.map((l) => l.name).join(', ')}
+                    </p>
+                  )}
+                  {result.retainedLegacyLabels.length > 0 && (
+                    <p className="text-muted-foreground">
+                      Keep existing labels: {result.retainedLegacyLabels.map((l) => l.name).join(', ')}
+                    </p>
+                  )}
+                  {result.snapshot && (
+                    <>
+                      <Guidance book={result.snapshot} collapsible />
+                      {groups(result.snapshot).map((group) => (
+                        <section key={group.key} className="space-y-1.5 rounded-lg border p-3">
+                          <h4 className="font-medium">{group.title}</h4>
+                          {(['entryRules', 'exitRules'] as const).map(
+                            (section) =>
+                              group[section].length > 0 && (
+                                <div key={section}>
+                                  <p className="text-xs text-muted-foreground">
+                                    {section === 'entryRules' ? 'Entry' : 'Exit'}
+                                  </p>
+                                  <ol className="list-decimal space-y-1 pl-5">
+                                    {group[section].map((rule) => (
+                                      <li key={rule.id} className="break-words">
+                                        {rule.text}
+                                      </li>
+                                    ))}
+                                  </ol>
+                                </div>
+                              ),
+                          )}
+                        </section>
+                      ))}
+                    </>
+                  )}
+                </>
               )}
             </div>
           )}
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" disabled={disabled} onClick={close}>
+            <Button type="button" variant="ghost" disabled={disabled} onClick={close}>
               Cancel
             </Button>
-            {change && (
+            {(remove || available) && (
               <Button
                 type="button"
                 disabled={disabled || preview.isFetching || preview.isError || !result}
@@ -322,6 +423,15 @@ const choices: Array<{ value: RuleState; label: string }> = [
   { value: 'BROKEN', label: 'Broken' },
   { value: 'NOT_APPLICABLE', label: 'Not applicable' },
 ]
+function score(rules: Rule[], answers: Review['answers']): Score {
+  const states = rules.map((rule) => answers.find((a) => a.ruleId === rule.id)?.state)
+  return {
+    followed: states.filter((s) => s === 'FOLLOWED').length,
+    broken: states.filter((s) => s === 'BROKEN').length,
+    notApplicable: states.filter((s) => s === 'NOT_APPLICABLE').length,
+    pending: states.filter((s) => !s).length,
+  }
+}
 
 export function Checklist({ review, change }: { review: Review; change: (value: Review) => void }) {
   const { snapshot, answers } = review
@@ -329,21 +439,12 @@ export function Checklist({ review, change }: { review: Review; change: (value: 
   function choose(ruleId: string, state: RuleState | null) {
     const next = answers.filter((a) => a.ruleId !== ruleId)
     if (state) next.push({ ruleId, state })
-    function score(rules: Rule[]): Score {
-      const states = rules.map((rule) => next.find((a) => a.ruleId === rule.id)?.state)
-      return {
-        followed: states.filter((s) => s === 'FOLLOWED').length,
-        broken: states.filter((s) => s === 'BROKEN').length,
-        notApplicable: states.filter((s) => s === 'NOT_APPLICABLE').length,
-        pending: states.filter((s) => !s).length,
-      }
-    }
     change({
       ...review,
       answers: next,
-      entry: score(snapshot.entryRules),
-      exit: score(snapshot.exitRules),
-      overall: score([...snapshot.entryRules, ...snapshot.exitRules]),
+      entry: score(snapshot.entryRules, next),
+      exit: score(snapshot.exitRules, next),
+      overall: score([...snapshot.entryRules, ...snapshot.exitRules], next),
     })
   }
   return (
@@ -352,54 +453,46 @@ export function Checklist({ review, change }: { review: Review; change: (value: 
         <h3 className="flex min-w-0 items-center gap-2 font-semibold [overflow-wrap:anywhere]">
           <BookOpen className="size-4 shrink-0 text-muted-foreground" aria-hidden />
           {snapshot.name}
-          {snapshot.variation && ' · ' + snapshot.variation.name}
         </h3>
         <span className="rounded-md bg-muted px-2 py-1 text-xs font-medium tabular-nums" aria-live="polite">
           Overall · {scoreLabel(review.overall)}
         </span>
       </div>
       <Guidance book={snapshot} collapsible />
-      {(['entry', 'exit'] as const)
-        .filter((key) => snapshot[`${key}Rules`].length > 0)
-        .map((key) => (
-          <section key={key}>
-            <div className="flex justify-between text-sm font-medium">
-              <h4>{key === 'entry' ? 'Entry rules' : 'Exit rules'}</h4>
-              <span className="text-muted-foreground tabular-nums">{scoreLabel(review[key])}</span>
-            </div>
-            {snapshot[`${key}Rules`].map((rule, index) => (
-              <div key={rule.id}>
-                {snapshot.variation &&
-                  (index === 0 ||
-                    (key === 'entry' ? snapshot.sharedEntryRuleIds : snapshot.sharedExitRuleIds)?.includes(rule.id) !==
-                      (key === 'entry' ? snapshot.sharedEntryRuleIds : snapshot.sharedExitRuleIds)?.includes(
-                        snapshot[`${key}Rules`][index - 1].id,
-                      )) && (
-                    <h5 className="mt-3 text-xs font-medium text-muted-foreground">
-                      {(key === 'entry' ? snapshot.sharedEntryRuleIds : snapshot.sharedExitRuleIds)?.includes(rule.id)
-                        ? 'Shared rules'
-                        : snapshot.variation.name}
-                    </h5>
-                  )}
-
-                <div
-                  key={rule.id}
-                  className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 py-3 last:border-0 last:pb-0"
-                >
-                  <span id={prefix + rule.id} className="min-w-0 flex-[1_1_14rem] break-words text-sm">
-                    {rule.text}
-                  </span>
-                  <Toggles
-                    labelledBy={prefix + rule.id}
-                    options={choices}
-                    value={answers.find((a) => a.ruleId === rule.id)?.state ?? null}
-                    onChange={(state) => choose(rule.id, state)}
-                  />
-                </div>
-              </div>
-            ))}
-          </section>
-        ))}
+      {groups(snapshot).map((group) => (
+        <section key={group.key} className="space-y-3 rounded-lg border p-3">
+          <h4 className="text-sm font-semibold">{group.title}</h4>
+          {(['entryRules', 'exitRules'] as const).map(
+            (section) =>
+              group[section].length > 0 && (
+                <section key={section}>
+                  <div className="flex justify-between text-sm font-medium">
+                    <h5>{section === 'entryRules' ? 'Entry rules' : 'Exit rules'}</h5>
+                    <span className="text-muted-foreground tabular-nums">
+                      {scoreLabel(score(group[section], answers))}
+                    </span>
+                  </div>
+                  {group[section].map((rule, index) => (
+                    <div
+                      key={rule.id}
+                      className="flex flex-wrap items-center justify-between gap-3 border-b border-border/50 py-3 last:border-0"
+                    >
+                      <p id={prefix + rule.id} className="min-w-0 flex-1 text-sm leading-relaxed">
+                        {index + 1}. {rule.text}
+                      </p>
+                      <Toggles
+                        labelledBy={prefix + rule.id}
+                        options={choices}
+                        value={answers.find((a) => a.ruleId === rule.id)?.state ?? null}
+                        onChange={(state) => choose(rule.id, state)}
+                      />
+                    </div>
+                  ))}
+                </section>
+              ),
+          )}
+        </section>
+      ))}
       <p className="text-xs text-muted-foreground">Select again to clear. “Not applicable” skips the rule.</p>
     </section>
   )

@@ -62,7 +62,7 @@ export function ChoiceField<T extends string>({
 }) {
   const current = choices.find((choice) => choice.value === value)
   return (
-    <div className="flex min-w-0 flex-col gap-1.5">
+    <div className="flex min-w-0 flex-col gap-2">
       <Label htmlFor={id} className={hideLabel ? 'sr-only' : labelClassName}>
         {label}
       </Label>

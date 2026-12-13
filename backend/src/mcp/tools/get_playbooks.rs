@@ -36,9 +36,12 @@ pub enum Catalog {
     },
     Detail {
         playbook_id: String,
-        /// Read this variation's own rules, including archived variations.
-        /// Only active choices have an effective checklist for new assignments.
-        variation_id: Option<String>,
+        /// Read this edge card's own rules, including archived cards.
+        edge_id: Option<String>,
+        /// Read this tactic card's own rules within edge_id.
+        tactic_id: Option<String>,
+        /// The edges and tactics actually used. Read their combined effective checklist before applying.
+        selections: Option<Vec<Selection>>,
         #[serde(default)]
         performance: bool,
         offset: Option<usize>,
@@ -51,6 +54,23 @@ pub enum Catalog {
         limit: Option<u32>,
         cursor: Option<String>,
     },
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Selection {
+    /// Edge card ID from get_playbooks, not the label ID.
+    pub edge_id: String,
+    /// All tactic card IDs used within this edge. Several may be selected.
+    pub tactic_ids: Vec<String>,
+}
+impl Selection {
+    pub fn domain(self) -> playbooks::Selection {
+        playbooks::Selection {
+            edge_id: async_graphql::ID(self.edge_id),
+            tactic_ids: self.tactic_ids.into_iter().map(async_graphql::ID).collect(),
+        }
+    }
 }
 
 pub(super) fn label_json(l: &Label) -> Value {
@@ -75,8 +95,12 @@ pub(super) fn text_page(text: &str, offset: usize) -> (String, Option<usize>) {
     (part, chars.next().map(|_| offset + 4000))
 }
 
-pub(super) fn variation_json(v: &playbooks::Variation) -> Value {
-    json!({"id":v.id,"name":v.name,"position":v.position,"archived":v.archived,"edges":v.edges,"entryTactics":v.entry_tactics,"entryRules":v.entry_rules,"exitRules":v.exit_rules})
+pub(super) fn tactic_json(t: &playbooks::Tactic) -> Value {
+    json!({"id":t.id,"label":t.label,"position":t.position,"archived":t.archived,"entryRules":t.entry_rules,"exitRules":t.exit_rules})
+}
+pub(super) fn edge_json(e: &playbooks::Edge) -> Value {
+    json!({"id":e.id,"label":e.label,"position":e.position,"archived":e.archived,"entryRules":e.entry_rules,"exitRules":e.exit_rules,
+        "tactics":e.tactics.iter().map(|t|json!({"id":t.id,"label":t.label,"position":t.position,"archived":t.archived,"entryRuleCount":t.entry_rules.len(),"exitRuleCount":t.exit_rules.len()})).collect::<Vec<_>>()})
 }
 pub(super) fn book_json(b: &Playbook, offset: usize) -> Value {
     let (notes, next) = text_page(&notes::plain_text(&b.notes), offset);
@@ -89,10 +113,12 @@ pub(super) fn book_json(b: &Playbook, offset: usize) -> Value {
         "exitRules": b.exit_rules,
         "notes": notes,
         "nextOffset": next,
-        "variation":b.variation,"formatVersion":b.format_version,
+        "formatVersion":b.format_version,"selectedEdges":b.selected_edges,
+        "selections":b.selections.iter().map(|s|json!({"edgeId":s.edge_id,"tacticIds":s.tactic_ids})).collect::<Vec<_>>(),
+        "ruleGroups":b.rule_groups.iter().map(|g|json!({"name":g.name,"edgeId":g.edge_id,"tacticId":g.tactic_id,"entryRuleIds":g.entry_rule_ids,"exitRuleIds":g.exit_rule_ids})).collect::<Vec<_>>(),
         "sharedEntryRuleIds":b.shared_entry_rule_ids,"sharedExitRuleIds":b.shared_exit_rule_ids,
-        "variations":b.variations.iter().map(|v|json!({"id":v.id,"name":v.name,"position":v.position,"archived":v.archived,
-            "edges":v.edges,"entryTactics":v.entry_tactics,"entryRuleCount":v.entry_rules.len(),"exitRuleCount":v.exit_rules.len()})).collect::<Vec<_>>(),
+        "structure":b.structure.iter().map(|e|json!({"id":e.id,"label":e.label,"position":e.position,"archived":e.archived,
+            "entryRuleCount":e.entry_rules.len(),"exitRuleCount":e.exit_rules.len(),"tactics":edge_json(e)["tactics"]})).collect::<Vec<_>>(),
         "edges": b.edges,
         "entryTactics": b.entry_tactics,
     })
@@ -130,7 +156,7 @@ pub(super) fn review_json(r: &PlaybookReview, offset: usize) -> Value {
 
 #[tool_router(router = get_playbooks_router, vis = "pub(super)")]
 impl TradstryMcp {
-    /// Read reusable strategies across workspaces. List by exact name, get detail by ID with ordered rules and guidance, or look up labels by kind. Ask about ambiguous matches. For an assigned trade use its saved checklist from get_trades. With variations, request detail using variation_id: selectedVariation contains its own editable rules, while effective combines shared and selected rules. Archived variations remain readable but cannot be newly assigned; check assignable. Never copy effective rules into a variation edit.
+    /// Read playbooks, edges, tactics and labels across workspaces. Detail lists edge/tactic cards; edge_id returns selectedEdge's own rules and edge_id+tactic_id returns selectedTactic's own rules, including archived cards. Pass selections to read the combined effective checklist: playbook rules once, each selected edge once, and every selected tactic. Only choose tactics the trader used. Never copy effective rules into a card edit. For an assigned trade use its saved checklist from get_trades.
     #[tool(
         name = "get_playbooks",
         meta = reads(),
@@ -150,7 +176,9 @@ impl TradstryMcp {
         let (key, items, filters, limit, cursor) = match args {
             Catalog::Detail {
                 playbook_id,
-                variation_id,
+                edge_id,
+                tactic_id,
+                selections,
                 performance,
                 offset,
             } => {
@@ -168,51 +196,44 @@ impl TradstryMcp {
                     Err(e) => return Ok(operations::failure(e)),
                 };
                 let mut data = book_json(&book, offset.unwrap_or_default());
-                let wanted = match variation_id.as_deref().map(operations::id).transpose() {
-                    Ok(key) => key.map(|key| async_graphql::ID(key.to_string())),
-                    Err(e) => return Ok(operations::failure(e)),
-                };
-                let selected = if let Some(key) = &wanted {
-                    let Some(variation) = book.variations.iter().find(|v| v.id == *key) else {
-                        return Ok(tool_error("Choose a variation ID from this playbook."));
+                if let Some(key) = &edge_id {
+                    let Some(edge) = book.structure.iter().find(|e| e.id.0 == *key) else {
+                        return Ok(tool_error("Choose an edge card ID from this playbook."));
                     };
-                    data["selectedVariation"] = variation_json(variation);
-                    Some(variation)
-                } else {
-                    None
-                };
+                    data["selectedEdge"] = edge_json(edge);
+                    if let Some(key) = &tactic_id {
+                        let Some(tactic) = edge.tactics.iter().find(|t| t.id.0 == *key) else {
+                            return Ok(tool_error("Choose a tactic card ID within this edge."));
+                        };
+                        data["selectedTactic"] = tactic_json(tactic);
+                    }
+                } else if tactic_id.is_some() {
+                    return Ok(tool_error("Provide edge_id when reading a tactic."));
+                }
                 data["assignable"] = json!(false);
                 data["effective"] = Value::Null;
-                if selected.is_some_and(|v| v.archived) {
-                    data["nextActions"] = json!([
-                        "This variation is archived. Its own rules are in selectedVariation and shared rules are at the top level. Restore it before assigning it to a new trade."
-                    ]);
-                } else if wanted.is_some()
-                    || book.variations.iter().filter(|v| !v.archived).count() <= 1
-                {
-                    match playbooks::effective(book.clone(), wanted.as_ref()) {
+                if selections.is_some() || book.structure.is_empty() {
+                    let explicit = selections.is_some();
+                    let wanted = selections
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(Selection::domain)
+                        .collect::<Vec<_>>();
+                    match playbooks::effective(book.clone(), &wanted) {
                         Ok(effective) => {
                             data["assignable"] = json!(!book.archived);
                             data["effective"] = book_json(&effective, offset.unwrap_or_default());
-                            if let Some(v) = &effective.variation {
-                                data["selectedVariation"] = json!(
-                                    book.variations
-                                        .iter()
-                                        .find(|b| b.id == v.id)
-                                        .map(variation_json)
-                                );
-                            }
                         }
-                        Err(e) if wanted.is_some() => return Ok(operations::failure(e)),
+                        Err(e) if explicit => return Ok(operations::failure(e)),
                         Err(_) => {
                             data["nextActions"] = json!([
-                                "No active variation is available. Read an archived variation using variation_id, or restore one before assigning this playbook."
+                                "Add rules or edge/tactic cards before assigning this playbook."
                             ]);
                         }
                     }
                 } else {
                     data["nextActions"] = json!([
-                        "Ask which variation, then read detail with variation_id for its complete effective checklist."
+                        "Ask which edges and tactics were used, then read detail with selections for the complete checklist. Archived cards can be read but must be restored before new assignments."
                     ]);
                 }
 

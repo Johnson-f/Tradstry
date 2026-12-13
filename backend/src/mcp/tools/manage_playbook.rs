@@ -37,9 +37,9 @@ pub struct Rule {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
-    /// Patch only changed variations; omitted variations survive. For the first
-    /// variation, move parent edge/tactic IDs into it and clear the parent lists.
-    variations: Option<Vec<VariationPatch>>,
+    /// Patch edge cards and their tactics. Omitted cards survive. Explicit delete
+    /// removes a definition, never a trade's saved checklist.
+    structure: Option<Vec<EdgePatch>>,
     name: Option<String>,
     /// Full ordered shared entry section. Move a rule by removing it from its
     /// old section and adding the same ID/text to its destination in one edit.
@@ -51,26 +51,45 @@ pub struct Definition {
     append_guidance: Option<String>,
     replace_guidance: Option<String>,
 }
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct VariationFields {
-    name: Option<String>,
-    /// Zero-based position. Update all affected positions together when reordering.
-    position: Option<i32>,
-    edge_ids: Option<Vec<String>>,
-    entry_tactic_ids: Option<Vec<String>>,
-    /// Full ordered variation-only entry rules, never the effective checklist.
+pub struct TacticFields {
+    /// An entry_tactic label ID. Create the label first with target=label if needed.
+    label_id: Option<String>,
+    /// Zero-based destination position within the edge.
+    position: Option<usize>,
+    /// Full ordered tactic-only entry rules, never the effective checklist.
     entry_rules: Option<Vec<Rule>>,
-    /// Full ordered variation-only exit rules. Preserve existing rule IDs.
+    /// Full ordered tactic-only exit rules. Preserve existing rule IDs.
     exit_rules: Option<Vec<Rule>>,
 }
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum VariationPatch {
-    Create { fields: VariationFields },
-    Edit { id: String, fields: VariationFields },
+pub enum TacticPatch {
+    Create { fields: TacticFields },
+    Edit { id: String, fields: TacticFields },
     Archive { id: String },
     Restore { id: String },
+    Delete { id: String },
+}
+#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeFields {
+    /// An edge label ID. This card's rules are shared by its selected tactics.
+    label_id: Option<String>,
+    position: Option<usize>,
+    entry_rules: Option<Vec<Rule>>,
+    exit_rules: Option<Vec<Rule>>,
+    tactics: Option<Vec<TacticPatch>>,
+}
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EdgePatch {
+    Create { fields: EdgeFields },
+    Edit { id: String, fields: EdgeFields },
+    Archive { id: String },
+    Restore { id: String },
+    Delete { id: String },
 }
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -173,11 +192,13 @@ fn definition(fields: Definition, old: Option<&Playbook>) -> operations::Result<
                             b.entry_rules
                                 .iter()
                                 .chain(&b.exit_rules)
-                                .chain(
-                                    b.variations
-                                        .iter()
-                                        .flat_map(|v| v.entry_rules.iter().chain(&v.exit_rules)),
-                                )
+                                .chain(b.structure.iter().flat_map(|e| {
+                                    e.entry_rules.iter().chain(&e.exit_rules).chain(
+                                        e.tactics.iter().flat_map(|t| {
+                                            t.entry_rules.iter().chain(&t.exit_rules)
+                                        }),
+                                    )
+                                }))
                                 .any(|r| r.id.0 == key)
                         }) =>
                     {
@@ -205,53 +226,122 @@ fn definition(fields: Definition, old: Option<&Playbook>) -> operations::Result<
             .map(|l| l.id.clone())
             .collect(),
     };
-    let updates = fields
-        .variations
-        .map(|patches| {
-            patches
-                .into_iter()
-                .map(|patch| -> operations::Result<playbooks::VariationInput> {
-                    let (key, create, fields, archive) = match patch {
-                        VariationPatch::Create { fields } => {
-                            (crate::db::new_id().to_string(), true, Some(fields), None)
-                        }
-                        VariationPatch::Edit { id, fields } => (id, false, Some(fields), None),
-                        VariationPatch::Archive { id } => (id, false, None, Some(true)),
-                        VariationPatch::Restore { id } => (id, false, None, Some(false)),
-                    };
-                    let previous = old.and_then(|b| b.variations.iter().find(|v| v.id.0 == key));
-                    if !create && previous.is_none() {
-                        return invalid("Choose a variation ID from this playbook.");
+    fn reorder<T>(
+        items: &mut Vec<T>,
+        index: usize,
+        position: Option<usize>,
+    ) -> operations::Result<()> {
+        if let Some(position) = position {
+            if position >= items.len() {
+                return invalid("Choose a position within this list.");
+            }
+            let item = items.remove(index);
+            items.insert(position, item);
+        }
+        Ok(())
+    }
+    let structure = if let Some(patches) = fields.structure {
+        let mut edges = old
+            .map(|b| {
+                b.structure
+                    .iter()
+                    .map(playbooks::EdgeInput::from)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for patch in patches {
+            let (key, create, fields, archived, deleted) = match patch {
+                EdgePatch::Create { fields } => {
+                    (crate::db::new_id().to_string(), true, fields, None, false)
+                }
+                EdgePatch::Edit { id, fields } => (id, false, fields, None, false),
+                EdgePatch::Archive { id } => (id, false, EdgeFields::default(), Some(true), false),
+                EdgePatch::Restore { id } => (id, false, EdgeFields::default(), Some(false), false),
+                EdgePatch::Delete { id } => (id, false, EdgeFields::default(), None, true),
+            };
+            let index = edges.iter().position(|e| e.id.0 == key);
+            if !create && index.is_none() {
+                return invalid("Choose an edge card ID from this playbook.");
+            }
+            if create && fields.label_id.is_none() {
+                return invalid("A new edge card needs an edge label_id.");
+            }
+            if deleted {
+                edges.remove(index.unwrap());
+                continue;
+            }
+            if create {
+                edges.push(playbooks::EdgeInput {
+                    id: ID(key),
+                    label_id: ID(String::new()),
+                    archived: false,
+                    entry_rules: vec![],
+                    exit_rules: vec![],
+                    tactics: vec![],
+                });
+            }
+            let index = index.unwrap_or(edges.len() - 1);
+            let edge = &mut edges[index];
+            if let Some(label) = fields.label_id {
+                edge.label_id = ID(label);
+            }
+            if let Some(archived) = archived {
+                edge.archived = archived;
+            }
+            edge.entry_rules = rules(fields.entry_rules, Some(&edge.entry_rules))?;
+            edge.exit_rules = rules(fields.exit_rules, Some(&edge.exit_rules))?;
+            for patch in fields.tactics.into_iter().flatten() {
+                let (key, create, fields, archived, deleted) = match patch {
+                    TacticPatch::Create { fields } => {
+                        (crate::db::new_id().to_string(), true, fields, None, false)
                     }
-                    let fields = fields.unwrap_or(VariationFields {
-                        name: None,
-                        position: None,
-                        edge_ids: None,
-                        entry_tactic_ids: None,
-                        entry_rules: None,
-                        exit_rules: None,
-                    });
-                    Ok(playbooks::VariationInput {
+                    TacticPatch::Edit { id, fields } => (id, false, fields, None, false),
+                    TacticPatch::Archive { id } => {
+                        (id, false, TacticFields::default(), Some(true), false)
+                    }
+                    TacticPatch::Restore { id } => {
+                        (id, false, TacticFields::default(), Some(false), false)
+                    }
+                    TacticPatch::Delete { id } => (id, false, TacticFields::default(), None, true),
+                };
+                let index = edge.tactics.iter().position(|t| t.id.0 == key);
+                if !create && index.is_none() {
+                    return invalid("Choose a tactic card ID within this edge.");
+                }
+                if create && fields.label_id.is_none() {
+                    return invalid("A new tactic card needs an entry_tactic label_id.");
+                }
+                if deleted {
+                    edge.tactics.remove(index.unwrap());
+                    continue;
+                }
+                if create {
+                    edge.tactics.push(playbooks::TacticInput {
                         id: ID(key),
-                        create,
-                        name: fields
-                            .name
-                            .or_else(|| previous.map(|v| v.name.clone()))
-                            .unwrap_or_default(),
-                        position: fields.position.or_else(|| previous.map(|v| v.position)),
-                        archived: archive.unwrap_or_else(|| previous.is_some_and(|v| v.archived)),
-                        edge_ids: ids(fields.edge_ids, previous.map(|v| &v.edges)),
-                        entry_tactic_ids: ids(
-                            fields.entry_tactic_ids,
-                            previous.map(|v| &v.entry_tactics),
-                        ),
-                        entry_rules: rules(fields.entry_rules, previous.map(|v| &v.entry_rules))?,
-                        exit_rules: rules(fields.exit_rules, previous.map(|v| &v.exit_rules))?,
-                    })
-                })
-                .collect::<operations::Result<Vec<_>>>()
-        })
-        .transpose()?;
+                        label_id: ID(String::new()),
+                        archived: false,
+                        entry_rules: vec![],
+                        exit_rules: vec![],
+                    });
+                }
+                let index = index.unwrap_or(edge.tactics.len() - 1);
+                let tactic = &mut edge.tactics[index];
+                if let Some(label) = fields.label_id {
+                    tactic.label_id = ID(label);
+                }
+                if let Some(archived) = archived {
+                    tactic.archived = archived;
+                }
+                tactic.entry_rules = rules(fields.entry_rules, Some(&tactic.entry_rules))?;
+                tactic.exit_rules = rules(fields.exit_rules, Some(&tactic.exit_rules))?;
+                reorder(&mut edge.tactics, index, fields.position)?;
+            }
+            reorder(&mut edges, index, fields.position)?;
+        }
+        Some(edges)
+    } else {
+        None
+    };
     let notes = old.map_or_else(|| NoteDocument::default().0, |b| b.notes.clone());
     let notes = match (fields.append_guidance, fields.replace_guidance) {
         (Some(_), Some(_)) => return invalid("Choose append or replace for guidance."),
@@ -260,7 +350,7 @@ fn definition(fields: Definition, old: Option<&Playbook>) -> operations::Result<
         _ => notes,
     };
     Ok(PlaybookInput {
-        variations: updates,
+        structure,
         name: fields
             .name
             .or_else(|| old.map(|b| b.name.clone()))
@@ -342,30 +432,38 @@ async fn apply(tx: &mut Tx<'_>, user: Uuid, command: Manage) -> operations::Resu
             if let Some(old) = before {
                 let usage:i64=sqlx::query_scalar("SELECT count(*) FROM trade_annotations WHERE user_id=$1 AND playbook_id=$2 AND orphaned_at IS NULL")
                     .bind(user).bind(book_id).fetch_one(&mut **tx).await?;
-                let mut before = book_json(&old, 0);
-                before["variations"] = json!(
-                    old.variations
-                        .iter()
-                        .map(super::get_playbooks::variation_json)
-                        .collect::<Vec<_>>()
-                );
-                let mut after = book_json(&saved, 0);
-                after["variations"] = json!(
-                    saved
-                        .variations
-                        .iter()
-                        .map(super::get_playbooks::variation_json)
-                        .collect::<Vec<_>>()
-                );
+                fn full_definition(book: &Playbook) -> Value {
+                    let mut data = book_json(book, 0);
+                    data["structure"] = json!(
+                        book.structure
+                            .iter()
+                            .map(|edge| {
+                                let mut data = super::get_playbooks::edge_json(edge);
+                                data["tactics"] = json!(
+                                    edge.tactics
+                                        .iter()
+                                        .map(super::get_playbooks::tactic_json)
+                                        .collect::<Vec<_>>()
+                                );
+                                data
+                            })
+                            .collect::<Vec<_>>()
+                    );
+                    data
+                }
+                let before = full_definition(&old);
+                let mut after = full_definition(&saved);
                 let known = old
                     .entry_rules
                     .iter()
                     .chain(&old.exit_rules)
-                    .chain(
-                        old.variations
-                            .iter()
-                            .flat_map(|v| v.entry_rules.iter().chain(&v.exit_rules)),
-                    )
+                    .chain(old.structure.iter().flat_map(|e| {
+                        e.entry_rules.iter().chain(&e.exit_rules).chain(
+                            e.tactics
+                                .iter()
+                                .flat_map(|t| t.entry_rules.iter().chain(&t.exit_rules)),
+                        )
+                    }))
                     .map(|r| r.id.0.as_str())
                     .collect::<Vec<_>>();
                 fn mask_rules(value: &mut Value, known: &[&str]) {
@@ -378,11 +476,22 @@ async fn apply(tx: &mut Tx<'_>, user: Uuid, command: Manage) -> operations::Resu
                     }
                 }
                 mask_rules(&mut after, &known);
-                for variation in after["variations"].as_array_mut().expect("variation array") {
-                    if !old.variations.iter().any(|v| variation["id"] == v.id.0) {
-                        variation["id"] = Value::Null;
+                for edge in after["structure"].as_array_mut().expect("edge array") {
+                    if !old.structure.iter().any(|e| edge["id"] == e.id.0) {
+                        edge["id"] = Value::Null;
                     }
-                    mask_rules(variation, &known);
+                    mask_rules(edge, &known);
+                    for tactic in edge["tactics"].as_array_mut().expect("tactic array") {
+                        if !old
+                            .structure
+                            .iter()
+                            .flat_map(|e| &e.tactics)
+                            .any(|t| tactic["id"] == t.id.0)
+                        {
+                            tactic["id"] = Value::Null;
+                        }
+                        mask_rules(tactic, &known);
+                    }
                 }
                 result.preview = Some(json!({
                     "before":before,"after":after,"tradeCount":usage,
@@ -442,8 +551,8 @@ async fn apply(tx: &mut Tx<'_>, user: Uuid, command: Manage) -> operations::Resu
 
 #[tool_router(router = manage_playbook_router, vis = "pub(super)")]
 impl TradstryMcp {
-    /// Create, edit, archive or restore one reusable playbook or shared label across workspaces. Preserve existing rule IDs and omit unchanged fields. Merge and deletion are website-only.
-    /// Read selectedVariation before editing its own rules. To share or unshare a rule, remove it from the source and add the same ID/text to the destination in one edit. A first variation must receive the parent's edge/tactic IDs while clearing those parent lists. Reorder by updating all affected positions together. Archive keeps historical reviews; restore makes a variation available again. All variation edits use the parent playbook version.
+    /// Create, edit, archive or restore a reusable playbook or shared label across workspaces. Preserve existing rule IDs and omit unchanged fields. Global label merge and deletion are website-only; edge/tactic card deletion uses structure patches.
+    /// The structure contains edge cards and nested tactic cards linked to existing labels. Read selectedEdge or selectedTactic before editing its own rules. Patch only changed cards; use explicit delete to remove a card, including an edge's tactics. Archive is reversible. All historical trade checklists stay unchanged. To move a rule, remove it from the source and add the same ID/text to the destination in one edit. Position changes are applied in command order. Every edit uses the parent playbook version and confirms replacements.
     /// Use operation_id from a fresh read. Retry unchanged with the same ID. For confirmation_required, show the preview and wait for approval before supplying confirmation_token.
     #[tool(name = "manage_playbook", meta = writes(),annotations(title = "manage playbook",read_only_hint=false,destructive_hint=true,idempotent_hint=true,open_world_hint=false))]
     async fn manage_playbook(
