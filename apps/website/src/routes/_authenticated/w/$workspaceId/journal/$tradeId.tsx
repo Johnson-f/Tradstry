@@ -264,7 +264,7 @@ function JournalLabels({ annotation }: { annotation: TradeAnnotation | null }) {
         Journal
       </h2>
       <dl className="mt-2">
-        {annotation.playbook && <Tile label="Playbook">{annotation.playbook.name}</Tile>}
+        {annotation.playbook && <Tile label="Playbook">{annotation.playbook.name}{annotation.playbook.variation && ` · ${annotation.playbook.variation.name}`}</Tile>}
         <Tile label="Edges">
           <Chips labels={edges} />
         </Tile>

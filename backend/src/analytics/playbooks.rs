@@ -12,6 +12,7 @@ use crate::trades::{
 
 #[derive(SimpleObject, Default)]
 pub struct PlaybookStats {
+    variations: Vec<VariationStats>,
     playbook_id: ID,
     closed: i64,
     wins: i64,
@@ -49,9 +50,9 @@ pub(crate) enum Metric {
     AverageNet,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, SimpleObject)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Performance {
+pub struct Performance {
     pub closed: i64,
     wins: i64,
     losses: i64,
@@ -87,6 +88,8 @@ impl Performance {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RuleHistory {
+    variation_id: Option<Uuid>,
+    origin: &'static str,
     version: i32,
     section: &'static str,
     rule_id: String,
@@ -98,6 +101,12 @@ struct RuleHistory {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Group {
+    #[serde(
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "variation_values"
+    )]
+    pub variations: BTreeMap<String, Group>,
+    pub variation_id: Option<Uuid>,
     pub playbook_id: Uuid,
     pub name: String,
     archived: bool,
@@ -112,7 +121,64 @@ pub(crate) struct Group {
     overall_trades: i64,
     rules: Vec<RuleHistory>,
 }
+fn variation_values<S: serde::Serializer>(
+    values: &BTreeMap<String, Group>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(values.values())
+}
+
+#[derive(SimpleObject)]
+pub struct VariationStats {
+    variation_id: Option<ID>,
+    name: String,
+    archived: bool,
+    performance: Performance,
+    entry: RuleScore,
+    exit: RuleScore,
+    overall: RuleScore,
+    entry_trades: i64,
+    exit_trades: i64,
+    overall_trades: i64,
+}
 impl Group {
+    pub fn view(&self, variation: Option<&str>) -> Option<&Self> {
+        match variation {
+            None => Some(self),
+            Some(key) => self.variations.get(key),
+        }
+    }
+    fn record(&mut self, net: Decimal, band: Decimal, entry: RuleScore, exit: RuleScore) {
+        self.totals.record(net, band);
+        let overall = entry.combine(exit);
+        include(&mut self.entry, &mut self.entry_trades, entry);
+        include(&mut self.exit, &mut self.exit_trades, exit);
+        include(&mut self.overall, &mut self.overall_trades, overall);
+        let bucket = if overall.pending > 0 {
+            Adherence::Pending
+        } else if overall.broken > 0 {
+            Adherence::WithBreak
+        } else if overall.followed > 0 {
+            Adherence::AllFollowed
+        } else {
+            Adherence::AllSkipped
+        };
+        self.adherence.entry(bucket).or_default().record(net, band);
+    }
+    fn finish(&mut self) {
+        self.totals.finish();
+        for k in [
+            Adherence::AllFollowed,
+            Adherence::WithBreak,
+            Adherence::Pending,
+            Adherence::AllSkipped,
+        ] {
+            self.adherence.entry(k).or_default().finish();
+        }
+        for child in self.variations.values_mut() {
+            child.finish();
+        }
+    }
     pub fn selected(&self, filter: Option<Adherence>) -> &Performance {
         match filter {
             Some(a) => &self.adherence[&a],
@@ -141,6 +207,11 @@ impl Report {
 
 #[derive(sqlx::FromRow)]
 struct AppliedTrade {
+    variation_id: Option<Uuid>,
+    variation_name: Option<String>,
+    variation_archived: bool,
+    shared_entry: Json<Vec<String>>,
+    shared_exit: Json<Vec<String>>,
     playbook_id: Option<Uuid>,
     name: Option<String>,
     archived: bool,
@@ -170,6 +241,22 @@ pub async fn playbook_stats(
         .map(|g| {
             let t = g.totals;
             PlaybookStats {
+                variations: g
+                    .variations
+                    .into_values()
+                    .map(|v| VariationStats {
+                        variation_id: v.variation_id.map(|id| ID(id.to_string())),
+                        name: v.name,
+                        archived: v.archived,
+                        performance: v.totals,
+                        entry: v.entry,
+                        exit: v.exit,
+                        overall: v.overall,
+                        entry_trades: v.entry_trades,
+                        exit_trades: v.exit_trades,
+                        overall_trades: v.overall_trades,
+                    })
+                    .collect(),
                 playbook_id: ID(g.playbook_id.to_string()),
                 closed: t.closed,
                 net: t.net,
@@ -199,12 +286,18 @@ pub(crate) async fn playbook_report(
         .await?
         .breakeven_band;
     let rows=sqlx::query_as::<_,AppliedTrade>(sqlx::AssertSqlSafe(format!(
-        "SELECT a.playbook_id, t.net,p.name,p.archived_at IS NOT NULL AS archived,
+        "SELECT a.playbook_id, a.playbook_variation_id AS variation_id,
+            COALESCE(v.name,a.playbook_snapshot#>>'{{variation,name}}') AS variation_name,
+            v.archived_at IS NOT NULL AS variation_archived,
+            COALESCE(a.playbook_snapshot->'shared_entry_rule_ids','[]') AS shared_entry,
+            COALESCE(a.playbook_snapshot->'shared_exit_rule_ids','[]') AS shared_exit,
+            t.net,p.name,p.archived_at IS NOT NULL AS archived,
             (a.playbook_snapshot->>'version')::int AS version,
             COALESCE(a.playbook_snapshot->'entry_rules','[]') AS entry,
             COALESCE(a.playbook_snapshot->'exit_rules','[]') AS exit, COALESCE(a.playbook_answers,'{{}}') AS answers
          FROM trades t LEFT JOIN trade_annotations a ON a.user_id=t.user_id AND a.trade_id=t.id AND a.orphaned_at IS NULL
          LEFT JOIN playbooks p ON p.id=a.playbook_id AND p.user_id=t.user_id
+         LEFT JOIN playbook_variations v ON v.id=a.playbook_variation_id AND v.user_id=t.user_id
          WHERE t.user_id=$1 AND ($2::uuid IS NULL OR t.workspace_id=$2) AND {ELIGIBLE}
            AND ($3::timestamptz IS NULL OR t.closed_at >= $3) AND ($4::timestamptz IS NULL OR t.closed_at < $4)"
     ))).bind(user).bind(workspace).bind(from).bind(to).fetch_all(pool).await?;
@@ -221,29 +314,44 @@ pub(crate) async fn playbook_report(
             archived: row.archived,
             ..Default::default()
         });
-        g.totals.record(row.net, band);
         let entry = RuleScore::score(&row.entry, &row.answers);
         let exit = RuleScore::score(&row.exit, &row.answers);
-        let overall = entry.combine(exit);
-        include(&mut g.entry, &mut g.entry_trades, entry);
-        include(&mut g.exit, &mut g.exit_trades, exit);
-        include(&mut g.overall, &mut g.overall_trades, overall);
-        let bucket = if overall.pending > 0 {
-            Adherence::Pending
-        } else if overall.broken > 0 {
-            Adherence::WithBreak
-        } else if overall.followed > 0 {
-            Adherence::AllFollowed
-        } else {
-            Adherence::AllSkipped
-        };
-        g.adherence.entry(bucket).or_default().record(row.net, band);
+        g.record(row.net, band, entry, exit);
+        let key = row
+            .variation_id
+            .map_or_else(|| "none".into(), |id| id.to_string());
+        g.variations
+            .entry(key)
+            .or_insert_with(|| Group {
+                playbook_id: id,
+                variation_id: row.variation_id,
+                name: row.variation_name.unwrap_or_else(|| "No variation".into()),
+                archived: row.variation_archived,
+                ..Default::default()
+            })
+            .record(row.net, band, entry, exit);
         let version = row.version.unwrap_or_default();
         for (section, list) in [("entry", &row.entry), ("exit", &row.exit)] {
             for rule in list.iter() {
+                let shared = if section == "entry" {
+                    &row.shared_entry
+                } else {
+                    &row.shared_exit
+                };
+                let origin = if row.variation_id.is_none() || shared.contains(&rule.id.0) {
+                    None
+                } else {
+                    row.variation_id
+                };
                 let item = rules
-                    .entry((id, version, section, rule.id.0.clone()))
+                    .entry((id, version, section, origin, rule.id.0.clone()))
                     .or_insert_with(|| RuleHistory {
+                        variation_id: origin,
+                        origin: if origin.is_some() {
+                            "variation"
+                        } else {
+                            "shared"
+                        },
                         version,
                         section,
                         rule_id: rule.id.0.clone(),
@@ -263,15 +371,7 @@ pub(crate) async fn playbook_report(
     }
     report.unassigned.finish();
     for g in report.groups.values_mut() {
-        g.totals.finish();
-        for k in [
-            Adherence::AllFollowed,
-            Adherence::WithBreak,
-            Adherence::Pending,
-            Adherence::AllSkipped,
-        ] {
-            g.adherence.entry(k).or_default().finish();
-        }
+        g.finish();
     }
     Ok(report)
 }

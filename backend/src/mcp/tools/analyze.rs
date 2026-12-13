@@ -164,6 +164,7 @@ enum Query {
         workspace: Option<String>,
         period: Option<Period>,
         playbook_id: Option<String>,
+        variation_id: Option<String>,
         adherence: Option<Adherence>,
         rank_by: Option<Metric>,
         limit: Option<u32>,
@@ -236,6 +237,7 @@ impl TradstryMcp {
                 workspace,
                 period,
                 playbook_id,
+                variation_id,
                 adherence,
                 rank_by,
                 limit,
@@ -270,11 +272,17 @@ impl TradstryMcp {
                         playbook_id
                             .as_ref()
                             .is_none_or(|s| g.playbook_id.to_string() == *s)
-                            && g.selected(adherence).closed > 0
+                            && g.view(variation_id.as_deref())
+                                .is_some_and(|v| v.selected(adherence).closed > 0)
                     })
                     .collect::<Vec<_>>();
                 if let Some(m) = rank_by {
-                    books.sort_by_key(|b| std::cmp::Reverse(b.selected(adherence).metric(m)));
+                    books.sort_by_key(|b| {
+                        std::cmp::Reverse(
+                            b.view(variation_id.as_deref())
+                                .and_then(|v| v.selected(adherence).metric(m)),
+                        )
+                    });
                 }
                 let filters = json!([
                     "playbooks",
@@ -282,6 +290,7 @@ impl TradstryMcp {
                     window.from,
                     window.to,
                     playbook_id,
+                    variation_id,
                     adherence,
                     rank_by
                 ]);
@@ -295,7 +304,10 @@ impl TradstryMcp {
                         .iter()
                         .map(|b| {
                             let mut v = json!(b);
-                            v["selected"] = json!(b.selected(adherence));
+                            v["selected"] = json!(
+                                b.view(variation_id.as_deref())
+                                    .map(|v| v.selected(adherence))
+                            );
                             v
                         })
                         .collect::<Vec<_>>()
@@ -308,6 +320,7 @@ impl TradstryMcp {
                 data["unassigned"] = json!(report.unassigned);
                 data["volume"] = json!(volume);
                 data["adherenceFilter"] = json!(adherence);
+                data["variationFilter"] = json!(variation_id);
                 data["warnings"] = json!([
                     "Coverage and execution volume cover the whole period. Rule counts overlap. Associations do not establish causation."
                 ]);

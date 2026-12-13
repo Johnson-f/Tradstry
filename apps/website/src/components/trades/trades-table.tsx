@@ -114,8 +114,8 @@ export function TradesTable({
                 </TableCell>
                 <TableCell>
                   {trade.annotation?.playbook && (
-                    <p className="max-w-64 truncate text-[13px] font-medium" title={trade.annotation.playbook.name}>
-                      {trade.annotation.playbook.name}
+                    <p className="max-w-64 truncate text-[13px] font-medium" title={[trade.annotation.playbook.name,trade.annotation.playbook.variation?.name].filter(Boolean).join(' · ')}>
+                      {trade.annotation.playbook.name}{trade.annotation.playbook.variation && ' · '+trade.annotation.playbook.variation.name}
                     </p>
                   )}
                   {labels.length > 0 ? (

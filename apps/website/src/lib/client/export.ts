@@ -47,6 +47,8 @@ const COLUMNS: Array<[header: string, value: (row: ExportRow) => string | number
   ['Broke 30-minute rule', (row) => yesNo(row.trade.annotation?.behavior.brokeThirtyMinuteRule)],
   ['Notes', (row) => (row.trade.annotation ? noteText(row.trade.annotation.notes).trim() : '')],
   ['Playbook', (row) => row.trade.annotation?.playbook?.name ?? ''],
+  ['Variation', (row) => row.trade.annotation?.playbook?.variation?.name ?? ''],
+  ['Variation ID', (row) => row.trade.annotation?.playbook?.variation?.id ?? ''],
   ['Playbook version', (row) => row.trade.annotation?.playbook?.version ?? null],
 ]
 

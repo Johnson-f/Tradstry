@@ -57,6 +57,7 @@ enum Assignment {
     Apply {
         playbook_id: String,
         version: i32,
+        variation_id: Option<String>,
         edge_ids: Vec<String>,
         entry_tactic_ids: Vec<String>,
     },
@@ -230,7 +231,7 @@ fn price(v: Option<f64>, old: Option<Decimal>) -> operations::Result<Option<Deci
 }
 fn review_fields(row: &TradeRow, review: Option<&PlaybookReview>) -> Value {
     json!({"initialStop":row.initial_stop,"plannedRisk":row.planned_risk,"market":row.behavior.market_regime,
-        "review":review.map(|r|review_json(r,0)),"tags":row.tags.iter().map(|l|&l.name).collect::<Vec<_>>(),"mistakes":row.mistakes.iter().map(|l|&l.name).collect::<Vec<_>>()})
+        "review":review.map(|r|review_json(r,0)),"tags":row.tags.iter().map(|l|&l.name).collect::<Vec<_>>(),"mistakes":row.mistakes.iter().map(|l|&l.name).collect::<Vec<_>>(),"edges":row.edges.0,"entryTactics":row.entry_tactics.0})
 }
 
 async fn apply(tx: &mut Tx<'_>, user: Uuid, p: Patch) -> operations::Result<Change> {
@@ -325,6 +326,7 @@ async fn apply(tx: &mut Tx<'_>, user: Uuid, p: Patch) -> operations::Result<Chan
                     return invalid("Cannot detach and answer together.");
                 }
                 input.playbook_change = Some(PlaybookChange {
+                    variation_id: None,
                     action: PlaybookAction::Clear,
                     id: ID(playbook_id),
                     version: None,
@@ -337,14 +339,26 @@ async fn apply(tx: &mut Tx<'_>, user: Uuid, p: Patch) -> operations::Result<Chan
             Assignment::Apply {
                 playbook_id,
                 version,
+                variation_id,
                 edge_ids,
                 entry_tactic_ids,
             } => {
                 let book_id = id(&playbook_id)?;
-                if old
-                    .as_ref()
-                    .is_some_and(|r| r.snapshot.id.0 == book_id.to_string())
+                let wanted = variation_id.map(ID);
+                let target = if let Some(r) = &old
+                    && r.snapshot.id.0 == book_id.to_string()
+                    && wanted.is_some()
+                    && r.snapshot.variation.as_ref().map(|v| &v.id) == wanted.as_ref()
                 {
+                    r.snapshot.clone()
+                } else {
+                    playbooks::effective(playbooks::get(tx, user, book_id).await?, wanted.as_ref())?
+                };
+                if old.as_ref().is_some_and(|r| {
+                    r.snapshot.id.0 == book_id.to_string()
+                        && r.snapshot.variation.as_ref().map(|v| &v.id)
+                            == target.variation.as_ref().map(|v| &v.id)
+                }) {
                     if old.as_ref().unwrap().snapshot.version != version {
                         return Err(TradeError::Conflict);
                     }
@@ -352,6 +366,7 @@ async fn apply(tx: &mut Tx<'_>, user: Uuid, p: Patch) -> operations::Result<Chan
                     applying = true;
                     replace |= old.is_some();
                     input.playbook_change = Some(PlaybookChange {
+                        variation_id: target.variation.as_ref().map(|v| v.id.clone()),
                         action: PlaybookAction::Apply,
                         id: ID(book_id.to_string()),
                         version: Some(version),
@@ -421,6 +436,7 @@ async fn apply(tx: &mut Tx<'_>, user: Uuid, p: Patch) -> operations::Result<Chan
             } else {
                 let b = &old.as_ref().unwrap().snapshot;
                 input.playbook_change = Some(PlaybookChange {
+                    variation_id: b.variation.as_ref().map(|v| v.id.clone()),
                     action: PlaybookAction::Answer,
                     id: b.id.clone(),
                     version: Some(b.version),
@@ -465,6 +481,7 @@ async fn apply(tx: &mut Tx<'_>, user: Uuid, p: Patch) -> operations::Result<Chan
 
 #[tool_router(router = journal_trade_router, vis = "pub(super)")]
 impl TradstryMcp {
+    /// For a playbook with multiple variations, ask the trader to choose one and read its effective checklist. Switching clears the entire checklist, including shared answers.
     /// Patch a specific journal entry using its current revision. Only save trader-provided facts. Ask about missing rules or ambiguous choices. Apply one strategy and answer its rules together. Add tags or mistakes only.
     /// Use operation_id from a fresh read. Retry unchanged with the same ID. For confirmation_required, show the preview and wait for approval before supplying confirmation_token.
     #[tool(name = "journal_trade", meta = writes(),annotations(title = "journal trade",read_only_hint=false,destructive_hint=true,idempotent_hint=true,open_world_hint=false))]

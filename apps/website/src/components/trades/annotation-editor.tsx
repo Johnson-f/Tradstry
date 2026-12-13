@@ -103,6 +103,7 @@ function reviewKey(draft: AnnotationDraft) {
     playbookChange: draft.review && [
       draft.review.snapshot.id,
       draft.review.snapshot.version,
+      draft.review.snapshot.variation?.id ?? null,
       draft.review.answers.map((a) => a.ruleId + a.state).sort(),
     ],
   }
@@ -323,7 +324,7 @@ export function AnnotationEditor({
     }
   }
 
-  const assign = async (change: Assignment) => {
+  const assign = async (change: Assignment, previewVersion?: number | null) => {
     if (changing.current || conflict || reloading) return false
     changing.current = true
     setAssigning(true)
@@ -331,6 +332,10 @@ export function AnnotationEditor({
     try {
       if (!(await persist.current())) return false
       const current = latest.current
+      if (previewVersion !== undefined && current.base.version !== previewVersion) {
+        setProblem('The trade changed. Review the refreshed assignment preview.')
+        return false
+      }
       const values = annotationInput(current.draft)
       if (!values.ok || current.invalid || current.conflict) return false
       const version = current.base.version
@@ -357,6 +362,7 @@ export function AnnotationEditor({
             ? !fresh?.playbook
             : fresh?.playbook?.id === change.id &&
               fresh.playbook.version === change.version &&
+              (fresh.playbook.variation?.id ?? null) === (change.variationId ?? null) &&
               change.edgeIds.every((id) => fresh.edges.some((l) => l.id === id)) &&
               change.entryTacticIds.every((id) => fresh.entryTactics.some((l) => l.id === id))
         if (
@@ -609,6 +615,8 @@ export function AnnotationEditor({
                 </Link>
               ) : (
                 <TradePlaybook
+                  tradeId={trade.id}
+                  version={base.version}
                   workspaceId={workspaceId}
                   review={draft.review}
                   disabled={assigning || conflict || reloading}

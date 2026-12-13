@@ -13,7 +13,7 @@ const trade = {
   annotation: {
     id: 'a1', tradeId: 't1', notes: createNoteDocument('Took it early, "too" early'), initialStop: '95', plannedRisk: null,
     edges: [{ id: 'e', kind: 'EDGE', name: 'Gap, and go', color: null, archived: false }],
-    playbook: { id: 'p', name: 'Open, then break', version: 2 },
+    playbook: { id: 'p', name: 'Open, then break', version: 2, variation:{id:'v',name:'Pullback'} },
     entryTactics: [], tags: [], mistakes: [], version: 1, updatedAt: '', orphaned: false,
     behavior: {
       conviction: 4, ruleAdherence: null, marketRegime: 'CHOPPY', plannedPreMarket: false, revengeTrade: true,
@@ -35,6 +35,6 @@ test('one row per trade with labels, behavior and plain-text notes', () => {
   expect(header.startsWith('Workspace,Symbol,Underlying')).toBe(true)
   expect(row).toContain('Paper,AAPL,AAPL,stock,,long,closed,2026-01-02T15:00:00Z')
   expect(row).toContain(',98.00,9.8,1.96,"Gap, and go",,,,95,,4,,Choppy,no,yes,,"Took it early, ""too"" early"')
-  expect(row.endsWith(',"Open, then break",2')).toBe(true)
+  expect(row.endsWith(',"Open, then break",Pullback,v,2')).toBe(true)
   expect(end).toBe('')
 })

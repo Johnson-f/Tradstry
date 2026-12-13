@@ -7,12 +7,15 @@ import { loadAllTrades, type TradePage } from './trade-list'
 
 const OPTION_FIELDS = 'underlying expiry right strike multiplier'
 export const LABEL_REF = 'id kind name color archived'
+export const VARIATION_REF = 'id name'
+export const VARIATION_FIELDS = `id name position archived edges { ${LABEL_REF} } entryTactics { ${LABEL_REF} } entryRules { id text } exitRules { id text }`
 export const PLAYBOOK_FIELDS = `id name version archived edges { ${LABEL_REF} } entryTactics { ${LABEL_REF} }
-  entryRules { id text } exitRules { id text } notes`
+  entryRules { id text } exitRules { id text } notes
+  variation { ${VARIATION_REF} } variations { ${VARIATION_FIELDS} } formatVersion sharedEntryRuleIds sharedExitRuleIds`
 const SCORE = 'followed broken pending notApplicable'
 const REVIEW = `playbookReview { snapshot { ${PLAYBOOK_FIELDS} } answers { ruleId state }
   entry { ${SCORE} } exit { ${SCORE} } overall { ${SCORE} } }`
-const ANNOTATION_FIELDS = `id tradeId playbook { id name version archived } notes edges { ${LABEL_REF} } entryTactics { ${LABEL_REF} } tags { ${LABEL_REF} }
+const ANNOTATION_FIELDS = `id tradeId playbook { id name version archived variation { id name } } notes edges { ${LABEL_REF} } entryTactics { ${LABEL_REF} } tags { ${LABEL_REF} }
   mistakes { ${LABEL_REF} } initialStop plannedRisk
   behavior { conviction marketRegime plannedPreMarket revengeTrade brokeThirtyMinuteRule ruleAdherence }
   version updatedAt orphaned`

@@ -3,9 +3,10 @@ import { GraphQLRequestError } from '@/lib/client/api'
 import { graphql } from '@/lib/client/backend'
 import { type NoteDocument, noteKey } from './note-document'
 import type { Decimal, LabelRef } from './trades-model'
-import { PLAYBOOK_FIELDS, TRADES_KEY } from './trades'
+import { LABEL_REF, PLAYBOOK_FIELDS, TRADES_KEY } from './trades'
 
 export interface PlaybookRef {
+  variation?: { id: string; name: string } | null
   id: string
   name: string
   version: number
@@ -15,7 +16,22 @@ export interface Rule {
   id: string
   text: string
 }
+export interface Variation {
+  id: string
+  name: string
+  position: number
+  archived: boolean
+  edges: LabelRef[]
+  entryTactics: LabelRef[]
+  entryRules: Rule[]
+  exitRules: Rule[]
+  create?: boolean
+}
 export interface Playbook extends PlaybookRef {
+  variations?: Variation[]
+  formatVersion?: number
+  sharedEntryRuleIds?: string[]
+  sharedExitRuleIds?: string[]
   edges: LabelRef[]
   entryTactics: LabelRef[]
   entryRules: Rule[]
@@ -40,8 +56,29 @@ export interface Review {
   exit: Score
   overall: Score
 }
+export interface VariationStats {
+  variationId: string | null
+  name: string
+  archived: boolean
+  performance: {
+    closed: number
+    wins: number
+    losses: number
+    breakeven: number
+    net: Decimal
+    winRate: Decimal | null
+    averageNet: Decimal | null
+  }
+  entry: Score
+  exit: Score
+  overall: Score
+  entryTrades: number
+  exitTrades: number
+  overallTrades: number
+}
 export interface PlaybookStats extends Omit<Review, 'answers' | 'snapshot'> {
   playbookId: string
+  variations: VariationStats[]
   closed: number
   wins: number
   losses: number
@@ -54,9 +91,9 @@ export interface PlaybookStats extends Omit<Review, 'answers' | 'snapshot'> {
 }
 export type Assignment =
   | { action: 'CLEAR'; id: string }
-  | { action: 'APPLY'; id: string; version: number; edgeIds: string[]; entryTacticIds: string[] }
+  | { action: 'APPLY'; id: string; version: number; edgeIds: string[]; entryTacticIds: string[]; variationId?: string }
 
-const REF = 'id name version archived'
+const REF = 'id name version archived variation { id name }'
 const FIELDS = PLAYBOOK_FIELDS
 const SCORE = 'followed broken pending notApplicable'
 const SCORES = `entry { ${SCORE} } exit { ${SCORE} } overall { ${SCORE} }`
@@ -78,6 +115,7 @@ export function usePlaybookStats(workspaceId: string) {
         await graphql<{ playbookStats: PlaybookStats[] }>(
           `query PlaybookStats($w: ID!) { playbookStats(workspaceId: $w) {
         playbookId closed net wins losses breakeven winRate entryTrades exitTrades overallTrades ${SCORES}
+        variations{variationId name archived performance{closed wins losses breakeven net winRate averageNet} ${SCORES} entryTrades exitTrades overallTrades}
       } }`,
           { w: workspaceId },
         )
@@ -104,11 +142,31 @@ export function definition(book: Playbook) {
     entryRules: book.entryRules.map(clean),
     exitRules: book.exitRules.map(clean),
     notes: book.notes,
+    ...(book.variations
+      ? {
+          variations: book.variations.map((v, position) => ({
+            id: v.id,
+            create: !!v.create,
+            name: v.name.trim(),
+            position,
+            archived: v.archived,
+            edgeIds: v.edges.map((l) => l.id).sort(),
+            entryTacticIds: v.entryTactics.map((l) => l.id).sort(),
+            entryRules: v.entryRules.map(clean),
+            exitRules: v.exitRules.map(clean),
+          })),
+        }
+      : {}),
   }
 }
 
 export function definitionKey(book: Playbook) {
-  return JSON.stringify({ ...definition(book), notes: noteKey(book.notes) })
+  const value = definition(book)
+  return JSON.stringify({
+    ...value,
+    variations: value.variations?.map((v) => ({ ...v, create: undefined })) ?? [],
+    notes: noteKey(book.notes),
+  })
 }
 
 async function write({ book, archive }: { book: Playbook; archive?: boolean }) {
@@ -159,6 +217,40 @@ export function useWritePlaybook() {
       client.setQueryData(bookKey(saved.id), saved)
       void client.invalidateQueries({ queryKey: TRADES_KEY })
     },
+  })
+}
+
+export interface AssignmentPreview {
+  snapshot: Playbook | null
+  addedLabels: LabelRef[]
+  removedLabels: LabelRef[]
+  retainedLegacyLabels: LabelRef[]
+  answersToClear: number
+  unchanged: boolean
+  annotationVersion: number | null
+  definitionVersion: number | null
+}
+export function useAssignmentPreview(
+  workspaceId: string,
+  tradeId: string,
+  version: number | null,
+  change: Assignment | null,
+) {
+  return useQuery({
+    queryKey: [...TRADES_KEY, workspaceId, tradeId, 'assignment-preview', version, change],
+    enabled: !!change,
+    queryFn: async () =>
+      (
+        await graphql<{ playbookAssignmentPreview: AssignmentPreview }>(
+          `query Preview($w:ID!,$t:ID!,$v:Int,$c:PlaybookChange!){
+        playbookAssignmentPreview(workspaceId:$w,tradeId:$t,expectedVersion:$v,change:$c){
+          snapshot{${PLAYBOOK_FIELDS}} addedLabels{${LABEL_REF}} removedLabels{${LABEL_REF}}
+          retainedLegacyLabels{${LABEL_REF}} answersToClear unchanged annotationVersion definitionVersion
+        }
+      }`,
+          { w: workspaceId, t: tradeId, v: version, c: change },
+        )
+      ).playbookAssignmentPreview,
   })
 }
 
