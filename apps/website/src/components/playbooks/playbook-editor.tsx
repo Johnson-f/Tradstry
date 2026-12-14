@@ -150,7 +150,7 @@ function RuleList({
   return (
     <section className="space-y-2">
       <div className="flex items-center justify-between gap-3">
-        <h3 className="text-sm font-medium">{label} rules</h3>
+        <h3 className="text-sm font-medium">{label} Rule</h3>
         <Button
           variant="ghost"
           size="sm"

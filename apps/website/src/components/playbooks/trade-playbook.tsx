@@ -372,7 +372,7 @@ export function TradePlaybook({
                               group[section].length > 0 && (
                                 <div key={section}>
                                   <p className="text-xs text-muted-foreground">
-                                    {section === 'entryRules' ? 'Entry' : 'Exit'}
+                                    {section === 'entryRules' ? 'Entry Rule' : 'Exit Rule'}
                                   </p>
                                   <ol className="list-decimal space-y-1 pl-5">
                                     {group[section].map((rule) => (
@@ -467,7 +467,7 @@ export function Checklist({ review, change }: { review: Review; change: (value: 
               group[section].length > 0 && (
                 <section key={section}>
                   <div className="flex justify-between text-sm font-medium">
-                    <h5>{section === 'entryRules' ? 'Entry rules' : 'Exit rules'}</h5>
+                    <h5>{section === 'entryRules' ? 'Entry Rule' : 'Exit Rule'}</h5>
                     <span className="text-muted-foreground tabular-nums">
                       {scoreLabel(score(group[section], answers))}
                     </span>
