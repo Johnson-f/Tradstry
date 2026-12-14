@@ -149,6 +149,7 @@ export function PlaybookNotes(props: NoteProps) {
 }
 
 function NoteBody({ trade, initialValue, disabled, onChange, onError }: NoteProps & { trade?: TradeContext }) {
+  const readingPlaybook = !trade && disabled
   const callbacks = useRef({ onChange, onError })
   useEffect(() => {
     callbacks.current = { onChange, onError }
@@ -208,10 +209,13 @@ function NoteBody({ trade, initialValue, disabled, onChange, onError }: NoteProp
                       }
                 }
                 aria-multiline="true"
+                aria-readonly={disabled}
                 spellCheck
-                className={`${trade ? 'min-h-64' : disabled ? '' : 'min-h-32'} break-words py-4 text-[15px] leading-7 outline-none [&_li::marker]:text-muted-foreground [&_[data-fill-mention]]:cursor-pointer [&_[data-fill-mention]]:box-decoration-clone [&_[data-fill-mention]]:rounded-md [&_[data-fill-mention]]:bg-accent [&_[data-fill-mention]]:px-1 [&_[data-fill-mention]]:font-medium [&_[data-fill-mention]:hover]:underline [&_[data-fill-mention]:focus-visible]:outline-2`}
+                className={`${trade ? 'min-h-64' : disabled ? '' : 'min-h-32'} break-words text-[15px] outline-none ${readingPlaybook ? 'py-0 leading-6 text-foreground/85 [overflow-wrap:anywhere] [&_p]:mb-2 [&_p:last-child]:mb-0 [&_p:has(>br:only-child)]:h-2 [&_p:has(>br:only-child)]:mb-0 [&_h1]:text-xl [&_h2]:text-lg [&_h3]:text-base [&_a]:cursor-pointer [&_a]:decoration-muted-foreground/60 [&_a:hover]:text-foreground [&_a:hover]:decoration-foreground' : 'py-4 leading-7'} [&_li::marker]:text-muted-foreground [&_[data-fill-mention]]:cursor-pointer [&_[data-fill-mention]]:box-decoration-clone [&_[data-fill-mention]]:rounded-md [&_[data-fill-mention]]:bg-accent [&_[data-fill-mention]]:px-1 [&_[data-fill-mention]]:font-medium [&_[data-fill-mention]:hover]:underline [&_[data-fill-mention]:focus-visible]:outline-2`}
                 onClick={(event) => {
-                  if (event.target instanceof Element && event.target.closest('a')) event.preventDefault()
+                  if (!readingPlaybook && event.target instanceof Element && event.target.closest('a')) {
+                    event.preventDefault()
+                  }
                 }}
               />
             }
