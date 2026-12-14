@@ -354,7 +354,7 @@ export function Guidance({ book, collapsible = false }: { book: Playbook; collap
           />
         </CollapsibleTrigger>
         <CollapsibleContent className="h-(--collapsible-panel-height) overflow-hidden transition-[height] duration-200 ease-out data-starting-style:h-0 data-ending-style:h-0 motion-reduce:transition-none">
-          <div className="mx-4 border-t border-border/70 [&_[role=textbox]]:py-3 [&_[role=textbox]>:last-child]:mb-0">
+          <div className="mx-4 border-t border-border/70 py-4">
             {notes}
           </div>
         </CollapsibleContent>
@@ -363,10 +363,13 @@ export function Guidance({ book, collapsible = false }: { book: Playbook; collap
   }
 
   return (
-    <div className="min-w-0">
-      <h3 className="font-medium text-sm">Playbook notes</h3>
-      {notes}
-    </div>
+    <section className="min-w-0 max-w-3xl overflow-hidden rounded-xl border border-border/70 bg-background">
+      <header className="flex items-center gap-2.5 border-b border-border/60 bg-muted/30 px-5 py-3.5">
+        <BookOpen className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+        <h2 className="text-sm font-semibold">Playbook Notes</h2>
+      </header>
+      <div className="px-5 py-5 sm:px-6">{notes}</div>
+    </section>
   )
 }
 
