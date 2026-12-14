@@ -5,6 +5,7 @@ import {
   ChartNoAxesColumn,
   ChevronLeft,
   ListChecks,
+  Link2,
   LogIn,
   LogOut,
   MousePointer2,
@@ -132,95 +133,142 @@ function Book({ book, workspaceId }: { book: Playbook; workspaceId: string }) {
 }
 
 function RulesAndNotes({ book }: { book: Playbook }) {
+  type Rules = Pick<Playbook, 'entryRules' | 'exitRules'>
+  const playbookSource = { name: `Playbook: ${book.name}`, rules: book }
   const sections = (
-    node: { entryRules: Array<{ id: string; text: string }>; exitRules: Array<{ id: string; text: string }> },
-    shared = false,
+    node: Rules,
+    sources: Array<{ name: string; rules: Rules }>,
+    scope: 'edge' | 'tactic',
   ) => (
-    <div className="grid gap-4 sm:grid-cols-2">
-      {(['entryRules', 'exitRules'] as const).map((key) => (
-        <div key={key} className="space-y-1.5">
-          <h5 className="text-sm font-medium">
-            {shared ? 'Shared ' : ''}
-            {key === 'entryRules' ? 'entry rules' : 'exit rules'}
-          </h5>
-          {node[key].length ? (
-            <ol className="list-decimal space-y-1 pl-5 text-sm">
-              {node[key].map((rule) => (
-                <li key={rule.id} className="break-words">
-                  {rule.text}
-                </li>
-              ))}
-            </ol>
-          ) : (
-            <p className="text-xs text-muted-foreground">No rules in this section.</p>
-          )}
-        </div>
-      ))}
+    <div className="grid gap-5 sm:grid-cols-2 sm:gap-6">
+      {(['entryRules', 'exitRules'] as const).map((key) => {
+        const inherited = sources.filter((source) => source.rules[key].length > 0)
+        const sharedCount = inherited.reduce((total, source) => total + source.rules[key].length, 0)
+        const total = node[key].length + sharedCount
+        const Heading = scope === 'edge' ? 'h4' : 'h5'
+        return (
+          <div key={key} className="min-w-0 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <Heading className="text-sm font-medium">{key === 'entryRules' ? 'Entry Rule' : 'Exit Rule'}</Heading>
+              <span className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground tabular-nums">
+                {total} total
+              </span>
+            </div>
+            {sharedCount > 0 && (
+              <div className="space-y-2 rounded-lg border border-border/50 bg-muted/30 px-3 py-2.5">
+                <p className="flex items-center gap-2 text-xs font-medium">
+                  <Link2 className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                  {node[key].length ? 'Also uses shared rules' : 'Uses shared rules'}
+                </p>
+                <ul className="space-y-1 text-xs text-muted-foreground">
+                  {inherited.map((source) => (
+                    <li key={source.name} className="flex items-start justify-between gap-3">
+                      <span className="min-w-0 break-words">{source.name}</span>
+                      <span className="shrink-0 tabular-nums">
+                        {source.rules[key].length} {source.rules[key].length === 1 ? 'rule' : 'rules'}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {node[key].length > 0 && (
+              <div className="space-y-2">
+                {sharedCount > 0 && <p className="text-xs text-muted-foreground">Rules for this {scope}</p>}
+                <ol className="list-decimal space-y-2 pl-5 text-sm leading-6 marker:text-muted-foreground">
+                  {node[key].map((rule) => (
+                    <li key={rule.id} className="break-words pl-1">
+                      {rule.text}
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
+            {total === 0 && (
+              <p className="text-sm text-muted-foreground">
+                No {key === 'entryRules' ? 'entry' : 'exit'} rules defined yet.
+              </p>
+            )}
+          </div>
+        )
+      })}
     </div>
   )
   return (
     <div className="space-y-6">
-      <div className="grid gap-5 md:grid-cols-2">
-        {(
-          [
-            ['Shared entry rules', LogIn, book.entryRules],
-            ['Shared exit rules', LogOut, book.exitRules],
-          ] as const
-        ).map(([title, Icon, rules]) => (
-          <Card key={title} className="min-w-0 gap-0 py-0 shadow-none">
-            <h2 className="flex items-center gap-2 border-b border-border/70 bg-muted/35 px-5 py-3.5 text-[15px] font-semibold">
-              <Icon className="size-4 text-muted-foreground" aria-hidden />
-              {title}
-              <span className="ml-auto text-sm font-normal text-muted-foreground tabular-nums">
-                {rules.length}
-              </span>
-            </h2>
-            {rules.length ? (
-              <ol className="divide-y divide-border/60 px-5">
-                {rules.map((rule, index) => (
-                  <li key={rule.id} className="flex items-start gap-3 py-4 leading-6">
-                    <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-muted text-xs tabular-nums">
-                      {index + 1}
-                    </span>
-                    <span className="min-w-0 break-words">{rule.text}</span>
-                  </li>
-                ))}
-              </ol>
-            ) : (
-              <p className="px-5 py-4 text-muted-foreground">No {title.toLowerCase()}.</p>
-            )}
-          </Card>
-        ))}
-      </div>
+      <section className="space-y-3">
+        <div className="space-y-1">
+          <h2 className="font-semibold">Shared Playbook Rules</h2>
+          <p className="text-sm text-muted-foreground">Apply to every edge and entry tactic in this playbook.</p>
+        </div>
+        <div className="grid gap-5 md:grid-cols-2">
+          {(
+            [
+              ['Entry Rule', LogIn, book.entryRules],
+              ['Exit Rule', LogOut, book.exitRules],
+            ] as const
+          ).map(([title, Icon, rules]) => (
+            <Card key={title} className="min-w-0 gap-0 py-0 shadow-none">
+              <h3 className="flex items-center gap-2 border-b border-border/70 bg-muted/35 px-5 py-3.5 text-[15px] font-semibold">
+                <Icon className="size-4 text-muted-foreground" aria-hidden />
+                {title}
+                <span className="ml-auto text-sm font-normal text-muted-foreground tabular-nums">
+                  {rules.length}
+                </span>
+              </h3>
+              {rules.length ? (
+                <ol className="divide-y divide-border/60 px-5">
+                  {rules.map((rule, index) => (
+                    <li key={rule.id} className="flex items-start gap-3 py-4 leading-6">
+                      <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-muted text-xs tabular-nums">
+                        {index + 1}
+                      </span>
+                      <span className="min-w-0 break-words">{rule.text}</span>
+                    </li>
+                  ))}
+                </ol>
+              ) : (
+                <p className="px-5 py-4 text-sm text-muted-foreground">No shared {title.toLowerCase()} defined.</p>
+              )}
+            </Card>
+          ))}
+        </div>
+      </section>
       {!!book.structure?.length && (
         <section className="space-y-4">
-          <h3 className="font-medium">Edges and entry tactics</h3>
+          <h2 className="font-semibold">Edges and Entry Tactics</h2>
           {book.structure.map((edge) => (
-            <section key={edge.id} className="space-y-4 rounded-xl border p-4">
-              <h4 className="flex items-center gap-2 font-medium">
-                <Target className="size-4 text-muted-foreground" aria-hidden />
-                {edge.label.name}
-                {(edge.archived || edge.label.archived) && (
-                  <span className="text-xs text-muted-foreground">Archived</span>
+            <section key={edge.id} className="overflow-hidden rounded-xl border border-border/70">
+              <header className="space-y-1 border-b border-border/60 bg-muted/30 px-4 py-3">
+                <h3 className="flex items-center gap-2 font-medium">
+                  <Target className="size-4 text-muted-foreground" aria-hidden />
+                  {edge.label.name}
+                  {(edge.archived || edge.label.archived) && (
+                    <span className="text-xs text-muted-foreground">Archived</span>
+                  )}
+                </h3>
+                <p className="text-xs text-muted-foreground">Edge rules are shared by its entry tactics.</p>
+              </header>
+              <div className="space-y-5 p-4">
+                {sections(edge, [playbookSource], 'edge')}
+                {edge.tactics.length > 0 && (
+                  <div className="space-y-3">
+                    <h4 className="text-sm font-medium text-muted-foreground">Entry Tactics</h4>
+                    {edge.tactics.map((tactic) => (
+                      <section key={tactic.id} className="space-y-4 rounded-lg border border-border/60 bg-background p-4">
+                        <h4 className="flex items-center gap-2 text-sm font-semibold">
+                          <MousePointer2 className="size-3.5 text-muted-foreground" aria-hidden />
+                          {tactic.label.name}
+                          {(tactic.archived || tactic.label.archived) && (
+                            <span className="text-xs text-muted-foreground">Archived</span>
+                          )}
+                        </h4>
+                        {sections(tactic, [playbookSource, { name: `Edge: ${edge.label.name}`, rules: edge }], 'tactic')}
+                      </section>
+                    ))}
+                  </div>
                 )}
-              </h4>
-              {sections(edge, true)}
-              {edge.tactics.length > 0 && (
-                <div className="space-y-3">
-                  {edge.tactics.map((tactic) => (
-                    <section key={tactic.id} className="space-y-3 rounded-lg border bg-muted/20 p-3">
-                      <h5 className="flex items-center gap-2 text-sm font-medium">
-                        <MousePointer2 className="size-3.5 text-muted-foreground" aria-hidden />
-                        {tactic.label.name}
-                        {(tactic.archived || tactic.label.archived) && (
-                          <span className="text-xs text-muted-foreground">Archived</span>
-                        )}
-                      </h5>
-                      {sections(tactic)}
-                    </section>
-                  ))}
-                </div>
-              )}
+              </div>
             </section>
           ))}
         </section>
